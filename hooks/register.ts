@@ -281,6 +281,17 @@ export const SERVER = 'autofit'
 const SETUP_TIMEOUT_MS = 600_000
 /** The line under the prompt while the mod installs Autofit. */
 export const INSTALLING_NOTICE = 'installing Autofit, about a minute; its tools connect when it is done'
+/** `/af login`'s answer while Autofit still installs: the sign-in starts once it is done. */
+export const LOGIN_AFTER_INSTALL =
+  'Autofit is still installing, about a minute. Once it is done, the sign-in starts by itself: your browser opens and the code shows under the prompt (if you are already signed in, the line says so instead).'
+/** The line, for a few seconds, once a sign-in is approved. */
+export const SIGNED_IN = 'signed in to TabPFN'
+/** The line, for a few seconds, when a sign-in queued during the install found a valid token. */
+export const ALREADY_SIGNED_IN = 'already signed in to TabPFN'
+/** How long either line stays before the doctor's own line replaces it. */
+export const SIGNED_IN_SHOWN_MS = 10_000
+/** How `/af login`'s answer starts when the sign-in could not start. */
+const LOGIN_FAILED = 'Could not start the sign-in: '
 /** The line when the install is there but Claude Code did not take the server back. */
 export const RECONNECT_NOTICE = 'installed: type /mcp, pick plugin:autofit:autofit and Reconnect'
 
@@ -847,6 +858,8 @@ export function register(on: On, _options: PluginOptions = {}) {
     looking: false,
     nextMs: 0,
     finishing: null as Promise<void> | null,
+    /** A `/af login` typed while Autofit installs, waiting for the install. */
+    afterInstall: null as Promise<void> | null,
   }
   /** The doctor's line under the prompt, as last pinned; both doctor runs set it through `pin`. */
   let pinned: string | undefined
@@ -1352,23 +1365,58 @@ export function register(on: On, _options: PluginOptions = {}) {
   }
 
   /**
+   * `/af login` typed while Autofit still installs: once the install is done, the
+   * sign-in starts by itself. Its outcome shows under the prompt: the code, or why
+   * it could not start.
+   */
+  function loginOnceInstalled(h: Host): void {
+    if (signIn.afterInstall) {
+      return
+    }
+    // Queued until the sign-in has started or failed: a `/af login` typed meanwhile
+    // starts no second one, and the doctor waits.
+    signIn.afterInstall = ensureInstalled(h)
+      .then(async () => {
+        const text = await login(h, false)
+        if (text.startsWith(LOGIN_FAILED)) {
+          pin(`sign-in not started (${text.slice(LOGIN_FAILED.length)}): type /af login`)
+        } else if (!signIn.finishing) {
+          // Signed in already: said for a moment, then the doctor's run has the line.
+          pin(ALREADY_SIGNED_IN)
+          Object.assign(selfCheck, { done: false, tries: 0, nextMs: nowMs + SIGNED_IN_SHOWN_MS })
+        }
+      })
+      .finally(() => {
+        signIn.afterInstall = null
+      })
+  }
+
+  /**
    * `/af login`: starts the sign-in (`autofit login --start`), which opens the
    * browser with the code filled in, pins the code under the prompt, and waits for
-   * the approval in the background (`--finish`). What to tell the user now.
+   * the approval in the background (`--finish`). While Autofit still installs, the
+   * sign-in starts once it is done (`queue`). What to tell the user now.
    */
-  async function login(h: Host): Promise<string> {
+  async function login(h: Host, queue = true): Promise<string> {
     if (signIn.finishing) {
       return `A sign-in is waiting for your approval: ${pinned ?? 'see the line under the prompt'}.`
     }
+    if (signIn.afterInstall && queue) {
+      return LOGIN_AFTER_INSTALL
+    }
     const run = await h.autofit(['login', '--start', '--json'])
-    let out: { already?: unknown; text?: unknown; user_code?: unknown; verification_uri?: unknown; expires_in?: unknown; browser_opened?: unknown } = {}
+    let out: { already?: unknown; text?: unknown; user_code?: unknown; verification_uri?: unknown; expires_in?: unknown; browser_opened?: unknown; installing?: unknown } = {}
     try {
       out = JSON.parse(run.stdout) as typeof out
     } catch {
       // Not JSON: the reason is in what it printed.
     }
+    if (run.exitCode !== 0 && out.installing === true && queue) {
+      loginOnceInstalled(h)
+      return LOGIN_AFTER_INSTALL
+    }
     if (run.exitCode !== 0 || typeof out.text !== 'string') {
-      return `Could not start the sign-in: ${errorOf(run) || 'autofit login gave no answer'}`
+      return `${LOGIN_FAILED}${errorOf(run) || 'autofit login gave no answer'}`
     }
     if (out.already === true) {
       signIn.waiting = false
@@ -1386,7 +1434,9 @@ export function register(on: On, _options: PluginOptions = {}) {
       .then(finished => {
         if (finished.exitCode === 0) {
           signIn.waiting = false
-          Object.assign(selfCheck, { done: false, tries: 0, nextMs: 0 })
+          // Said for a moment, then the doctor's run has the line.
+          pin(SIGNED_IN)
+          Object.assign(selfCheck, { done: false, tries: 0, nextMs: nowMs + SIGNED_IN_SHOWN_MS })
         } else {
           // Keep the token known before: one saved meanwhile (a shell, another
           // window, Claude) is then new. Without one known, any token found is
@@ -1402,7 +1452,7 @@ export function register(on: On, _options: PluginOptions = {}) {
     const browser = out.browser_opened === true
       ? 'Your browser opened with the code filled in: check that it matches, then approve.'
       : 'Open the link on any device, sign in, check the code and approve.'
-    return `${out.text}\n${browser} The line under the prompt clears once you have.`
+    return `${out.text}\n${browser} The line under the prompt says when you are signed in.`
   }
 
   /**
@@ -1701,12 +1751,17 @@ export function register(on: On, _options: PluginOptions = {}) {
    */
   async function checkSetup(): Promise<void> {
     const h = host
-    if (!h || !viewport || installing || selfCheck.done || selfCheck.running || nowMs < selfCheck.nextMs) {
+    if (!h || !viewport || installing || signIn.afterInstall || selfCheck.done || selfCheck.running || nowMs < selfCheck.nextMs) {
       return
     }
     selfCheck.running = true
     try {
       const d = await diagnose(h, viewport)
+      if (nowMs < selfCheck.nextMs) {
+        // A sign-in's line went up while this ran, and holds the line for a while:
+        // the run after it has the line.
+        return
+      }
       selfCheck.tries += 1
       if (d.installing && selfCheck.tries < DOCTOR_TRIES) {
         selfCheck.nextMs = nowMs + SCAN_MS

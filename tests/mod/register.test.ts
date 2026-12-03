@@ -4,11 +4,15 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import {
   ACTIVE_POLL_MS,
   ALIAS,
+  ALREADY_SIGNED_IN,
   AUTOFIT_SCRIPT,
   COMMAND,
   INSTALLING_NOTICE,
+  LOGIN_AFTER_INSTALL,
   RECONNECT_NOTICE,
   SETUP_SCRIPT,
+  SIGNED_IN,
+  SIGNED_IN_SHOWN_MS,
   IDLE_POLL_MS,
   SCAN_MS,
   WAKE_AFTER_MS,
@@ -226,7 +230,7 @@ type Options = {
   /** The plugin's first session at this version: the mod has not run the doctor for it. */
   firstRun?: boolean
   /** `hooks/setup.sh` (`check`: `--check`); the install is ready unless this says otherwise. */
-  setup?: (check: boolean) => Answer
+  setup?: (check: boolean) => Answer | Promise<Answer>
   /** This conversation's id (`$.session.id`); `conv-1` unless this says otherwise. */
   conversation?: () => string
   /** What `$.mcp.connect` answers the mod; connected unless this says otherwise. */
@@ -311,7 +315,7 @@ function world(on: On, current: () => Status | null, options: Options = {}) {
       expect(e.init?.env).toEqual(PLUGIN_ENV)
       const check = e.argv[4] === '--check'
       setups.push(check)
-      const answer = options.setup?.(check) ?? READY
+      const answer = (await options.setup?.(check)) ?? READY
       return { value: { ...answer, isStdoutTruncated: false, isStderrTruncated: false } }
     }
     // `autofit` runs through `sh -c AUTOFIT_SCRIPT autofit ...`, with the plugin's
@@ -1538,7 +1542,7 @@ describe('the doctor on its own', () => {
     expect(w.store.has('doctorChecked')).toBe(false)
   })
 
-  test('/af login: the code under the prompt, the browser opened; approved, the doctor runs again and the line clears', async ($, on) => {
+  test('/af login: the code under the prompt, the browser opened; approved, "signed in" for a moment, then the doctor runs again and the line clears', async ($, on) => {
     const noToken = [{ ...CHECKS[0], ok: false, detail: 'no TabPFN API token', fix: 'Sign in.' }, CHECKS[1]]
     let signedIn = false
     let approve: (a: Answer) => void = () => {}
@@ -1576,8 +1580,11 @@ describe('the doctor on its own', () => {
 
     signedIn = true
     approve(ok({ token_file: '/home/u/.autofit/login_token', text: 'Signed in.' }))
-    await w.clock.advance(SCAN_MS)
+    await w.clock.advance(TICK)
 
+    // Said for a moment, then the doctor's run clears the line.
+    expect(w.statuses.at(-1)).toBe(SIGNED_IN)
+    await w.clock.advance(SCAN_MS)
     expect(w.ran('doctor').length).toBeGreaterThanOrEqual(2)
     expect(w.statuses.at(-1)).toBeUndefined()
   })
@@ -1708,6 +1715,211 @@ describe('the doctor on its own', () => {
 
     expect(text).toBe('Already signed in: the token is valid.')
     expect(w.ran('login').filter(r => r[2] === '--finish')).toHaveLength(0)
+  })
+
+  test('/af login while Autofit installs (right after /reload-plugins): says so, and the sign-in starts once installed', async ($, on) => {
+    let installed = false
+    let finishInstall: () => void = () => {}
+    const w = world(on, () => FITTING, {
+      setup: check => {
+        if (check || installed) {
+          return installed ? READY : NOT_READY
+        }
+        return new Promise<Answer>(resolve => {
+          finishInstall = () => {
+            installed = true
+            resolve(READY)
+          }
+        })
+      },
+      answer: argv => {
+        if (argv[1] === 'login' && argv[2] === '--start') {
+          return installed
+            ? ok({ already: false, browser_opened: true, user_code: 'BCDF-GHJK', verification_uri: 'https://platform.example/device', expires_in: 600, text: 'To sign in, open the link.' })
+            : INSTALLING
+        }
+        if (argv[1] === 'login' && argv[2] === '--finish') {
+          return new Promise<Answer>(() => {})
+        }
+        return undefined
+      },
+    })
+
+    await $.session.start(SESSION)
+    await $.ui.render(footer(true))
+    await w.clock.advance(TICK)
+    expect(w.statuses.at(-1)).toBe(INSTALLING_NOTICE)
+
+    expect((await $.command.run(typed('login'))).text).toBe(LOGIN_AFTER_INSTALL)
+    // Typed again meanwhile: the same answer, and no second sign-in waits.
+    expect((await $.command.run(typed('login'))).text).toBe(LOGIN_AFTER_INSTALL)
+    expect(w.ran('login').filter(r => r[2] === '--start')).toHaveLength(1)
+
+    finishInstall()
+    await w.clock.advance(TICK)
+
+    expect(w.ran('login').filter(r => r[2] === '--start')).toHaveLength(2)
+    expect(w.ran('login').filter(r => r[2] === '--finish')).toHaveLength(1)
+    expect(w.statuses.at(-1)).toBe('approve code BCDF-GHJK at https://platform.example/device')
+    expect((await $.command.run(typed('login'))).text).toContain('waiting for your approval')
+  })
+
+  test('/af login while Autofit installs, already signed in: the line says so for a moment, then the doctor has it', async ($, on) => {
+    let installed = false
+    let finishInstall: () => void = () => {}
+    const w = world(on, () => FITTING, {
+      setup: check =>
+        check || installed
+          ? installed ? READY : NOT_READY
+          : new Promise<Answer>(resolve => {
+              finishInstall = () => {
+                installed = true
+                resolve(READY)
+              }
+            }),
+      answer: argv =>
+        argv[1] === 'login' && argv[2] === '--start'
+          ? installed ? ok({ already: true, token_file: '/home/u/.autofit/login_token', text: 'Already signed in: the token is valid.' }) : INSTALLING
+          : undefined,
+    })
+
+    await $.session.start(SESSION)
+    await $.ui.render(footer(true))
+    await w.clock.advance(TICK)
+    expect((await $.command.run(typed('login'))).text).toBe(LOGIN_AFTER_INSTALL)
+
+    finishInstall()
+    await w.clock.advance(TICK)
+
+    expect(w.statuses.at(-1)).toBe(ALREADY_SIGNED_IN)
+    expect(w.ran('login').filter(r => r[2] === '--finish')).toHaveLength(0)
+    await w.clock.advance(SIGNED_IN_SHOWN_MS - 2 * TICK)
+    expect(w.statuses.at(-1)).toBe(ALREADY_SIGNED_IN)
+    await w.clock.advance(3 * TICK)
+    expect(w.statuses.at(-1)).toBeUndefined()
+  })
+
+  test('/af login again while the queued sign-in starts: no second sign-in, and the doctor waits for it', async ($, on) => {
+    let installed = false
+    let finishInstall: () => void = () => {}
+    let started: (a: Answer) => void = () => {}
+    const w = world(on, () => FITTING, {
+      setup: check =>
+        check || installed
+          ? installed ? READY : NOT_READY
+          : new Promise<Answer>(resolve => {
+              finishInstall = () => {
+                installed = true
+                resolve(READY)
+              }
+            }),
+      answer: argv => {
+        if (argv[1] === 'login' && argv[2] === '--start') {
+          // Once installed, the start takes a while (it asks the API).
+          return installed ? new Promise<Answer>(resolve => (started = resolve)) : INSTALLING
+        }
+        if (argv[1] === 'login' && argv[2] === '--finish') {
+          return new Promise<Answer>(() => {})
+        }
+        return undefined
+      },
+    })
+
+    await $.session.start(SESSION)
+    await $.ui.render(footer(true))
+    await w.clock.advance(TICK)
+    await $.command.run(typed('login'))
+    finishInstall()
+    await w.clock.advance(TICK)
+    const doctorRuns = w.ran('doctor').length
+
+    // The queued start is under way: typed again, it starts nothing new.
+    expect((await $.command.run(typed('login'))).text).toBe(LOGIN_AFTER_INSTALL)
+    await w.clock.advance(SCAN_MS)
+    expect(w.ran('login').filter(r => r[2] === '--start')).toHaveLength(2)
+    expect(w.ran('doctor')).toHaveLength(doctorRuns)
+
+    started(ok({ already: false, browser_opened: true, user_code: 'BCDF-GHJK', verification_uri: 'https://platform.example/device', expires_in: 600, text: 'To sign in, open the link.' }))
+    await w.clock.advance(TICK)
+
+    expect(w.statuses.at(-1)).toBe('approve code BCDF-GHJK at https://platform.example/device')
+    expect(w.ran('login').filter(r => r[2] === '--start')).toHaveLength(2)
+    expect(w.ran('login').filter(r => r[2] === '--finish')).toHaveLength(1)
+  })
+
+  test('a doctor run under way when the sign-in is approved: its answer waits, "signed in" holds its time', async ($, on) => {
+    let holdDoctor = true
+    let releaseDoctor: () => void = () => {}
+    let approve: (a: Answer) => void = () => {}
+    const w = world(on, () => FITTING, {
+      answer: argv => {
+        if (argv[1] === 'doctor') {
+          if (!holdDoctor) return doctorOk(argv)
+          holdDoctor = false
+          return new Promise<Answer | undefined>(resolve => (releaseDoctor = () => resolve(doctorOk(argv))))
+        }
+        if (argv[1] === 'login' && argv[2] === '--start') {
+          return ok({ already: false, browser_opened: true, user_code: 'BCDF-GHJK', verification_uri: 'https://platform.example/device', expires_in: 600, text: 'To sign in, open the link.' })
+        }
+        if (argv[1] === 'login' && argv[2] === '--finish') {
+          return new Promise<Answer>(resolve => (approve = resolve))
+        }
+        return argv[1] === 'login' ? ok({ signed_in: false, source: null, text: '' }) : undefined
+      },
+    })
+
+    await $.session.start(SESSION)
+    await $.ui.render(footer(true))
+    await w.clock.advance(TICK)
+    expect(w.ran('doctor')).toHaveLength(1)
+    await $.command.run(typed('login'))
+
+    approve(ok({ token_file: '/home/u/.autofit/login_token', text: 'Signed in.' }))
+    await w.clock.advance(TICK)
+    expect(w.statuses.at(-1)).toBe(SIGNED_IN)
+
+    // The run that started before the approval ends now: it does not take the line.
+    releaseDoctor()
+    await w.clock.advance(TICK)
+    expect(w.statuses.at(-1)).toBe(SIGNED_IN)
+
+    await w.clock.advance(SIGNED_IN_SHOWN_MS)
+    expect(w.ran('doctor')).toHaveLength(2)
+    expect(w.statuses.at(-1)).toBeUndefined()
+  })
+
+  test('/af login while Autofit installs, and the install fails: the line says why, and to try again', async ($, on) => {
+    const failed: Answer = { exitCode: 1, stdout: '{"error": "Installing Autofit for /checkout failed: see setup.log", "installing": false}\n', stderr: '' }
+    let done = false
+    let finishInstall: () => void = () => {}
+    const w = world(on, () => FITTING, {
+      setup: check =>
+        check || done
+          ? NOT_READY
+          : new Promise<Answer>(resolve => {
+              finishInstall = () => {
+                done = true
+                resolve(NOT_READY)
+              }
+            }),
+      answer: argv => (argv[1] === 'login' && argv[2] === '--start') || argv[1] === 'doctor' ? (done ? failed : INSTALLING) : undefined,
+    })
+
+    await $.session.start(SESSION)
+    await $.ui.render(footer(true))
+    await w.clock.advance(TICK)
+    expect((await $.command.run(typed('login'))).text).toBe(LOGIN_AFTER_INSTALL)
+
+    finishInstall()
+    await w.clock.advance(TICK)
+
+    // Tried once more, not queued again; the line says why, until the doctor's
+    // run names the failed install with its fix.
+    expect(w.ran('login').filter(r => r[2] === '--start')).toHaveLength(2)
+    expect(w.statuses).toContain('sign-in not started (Installing Autofit for /checkout failed: see setup.log): type /af login')
+    await w.clock.advance(SCAN_MS + TICK)
+    expect(w.statuses.at(-1)).toBe('cannot run yet (Autofit install): type /af doctor')
+    expect(w.ran('login').filter(r => r[2] === '--start')).toHaveLength(2)
   })
 
   test('still installing for good: named once the tries run out', async ($, on) => {
