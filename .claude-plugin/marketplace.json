@@ -1,0 +1,15 @@
+{
+  "name": "priorlabs",
+  "description": "Autofit by Prior Labs, for Claude Code.",
+  "owner": {
+    "name": "Prior Labs"
+  },
+  "plugins": [
+    {
+      "name": "autofit",
+      "source": "./",
+      "description": "Autofit: an agent that improves on TabPFN for one table, followed and steered from Claude Code.",
+      "license": "Apache-2.0"
+    }
+  ]
+}

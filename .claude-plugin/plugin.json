@@ -1,0 +1,30 @@
+{
+  "name": "autofit",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "Autofit by Prior Labs: an agent that helps you build strong tabular prediction models on top of TabPFN. It scores each experiment on locked cross-validation folds and ensembles the best, with a sidebar, an approval card and /af to follow and steer it.",
+  "author": {
+    "name": "Prior Labs",
+    "url": "https://priorlabs.ai"
+  },
+  "homepage": "https://priorlabs.ai",
+  "repository": "https://github.com/PriorLabs/autofit",
+  "privacyPolicyUrl": "https://priorlabs.ai/privacy-policy",
+  "keywords": [
+    "tabpfn",
+    "tabular",
+    "machine-learning",
+    "automl",
+    "feature-engineering"
+  ],
+  "network": {
+    "hosts": [
+      "api.priorlabs.ai",
+      "api.anthropic.com",
+      "storage.googleapis.com",
+      "docs.priorlabs.ai",
+      "pypi.org",
+      "files.pythonhosted.org"
+    ]
+  }
+}
