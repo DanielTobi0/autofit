@@ -24,6 +24,7 @@
       "api.anthropic.com",
       "storage.googleapis.com",
       "docs.priorlabs.ai",
+      "platform.priorlabs.ai",
       "pypi.org",
       "files.pythonhosted.org"
     ]
