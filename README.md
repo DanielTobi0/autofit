@@ -175,9 +175,7 @@ yours.
 
 ## Example
 
-<p align="center">
-  <img src="docs/screenshot.png" width="800" alt="An Autofit session in Claude Code: the chat with a steering note and progress updates, an experiment waiting for approval with its code change, and the sidebar with every experiment's score and one earlier experiment opened to its diff">
-</p>
+![An Autofit session in Claude Code: the chat with a steering note and progress updates, an experiment waiting for approval with its code change, and the sidebar with every experiment's score and one earlier experiment opened to its diff](docs/screenshot.png)
 
 The screenshot shows a run on two years of hourly bike rentals, scored on the
 last five months of the data. Plain TabPFN had an RMSE of 59.39. After 7 of 20
