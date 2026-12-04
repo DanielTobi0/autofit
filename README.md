@@ -195,10 +195,18 @@ some data a handful of experiments will not beat it.
 - **Claude.** The agent is Claude Code, running under your own login or API
   key. It reads your table the same way Claude Code reads any file you work on.
   No other LLM provider is involved.
-- **TabPFN API.** The rows are sent to the TabPFN API to fit and score each
-  experiment and to predict. The Prior Labs
-  [privacy policy](https://priorlabs.ai/privacy-policy) and
+- **TabPFN API.** The rows are sent to the TabPFN API (`api.priorlabs.ai`) to
+  fit and score each experiment and to predict. The TabPFN client uploads the
+  table and downloads the predictions through short-lived signed links to
+  Google Cloud Storage (`storage.googleapis.com`) that the API hands out. The
+  Prior Labs [privacy policy](https://priorlabs.ai/privacy-policy) and
   [docs](https://docs.priorlabs.ai) describe what the API keeps.
+- **Signing in.** `/af login` opens the Prior Labs sign-in page
+  (`platform.priorlabs.ai`) in your browser; Autofit then gets its token from
+  the TabPFN API.
+- **Installing.** When Claude Code starts, the plugin installs Autofit's Python
+  dependencies with `uv`, at the exact versions in the plugin's `uv.lock`,
+  downloading them from PyPI (`pypi.org` and `files.pythonhosted.org`).
 - **Prior Labs docs.** The plugin adds the Prior Labs documentation server
   (`https://docs.priorlabs.ai/mcp`) to Claude Code. Claude searches it for
   TabPFN questions, and the search text can mention your task.
