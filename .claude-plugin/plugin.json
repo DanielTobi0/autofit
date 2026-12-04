@@ -10,6 +10,7 @@
   "homepage": "https://priorlabs.ai",
   "repository": "https://github.com/PriorLabs/autofit",
   "privacyPolicyUrl": "https://priorlabs.ai/privacy-policy",
+  "icon": "./.claude-plugin/icon.png",
   "keywords": [
     "tabpfn",
     "tabular",
