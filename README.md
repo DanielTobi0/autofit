@@ -277,15 +277,18 @@ hooks module (`hooks/register.ts`) acts in your conversation while a session
 this conversation started or follows is running:
 
 - **It sends prompts for you.** When Claude is idle and your prompt is empty, it
-  submits a prompt that starts with `Autofit <session>:` and gives the news: an
-  experiment waiting for your approval (after 5 seconds), new scores, a
-  question from the agent, a usage limit, a problem found in the data, or the
-  end of the session. Without an approval rule, that prompt tells Claude not
+  submits a prompt that starts with `Autofit <session>:` and says what changed
+  in the session. It does so when an experiment has waited 5 seconds for your
+  approval, the agent asks a question, a usage limit or a problem found in the
+  data pauses the session, or the session ends. Without an approval rule, that prompt tells Claude not
   to approve or skip for you. With a rule (`/af approval`), it tells Claude to
   approve a waiting experiment only if it clearly fits your rule, and to ask you
   otherwise.
-- **It adds the same news to your own prompts**, as context Claude sees with
-  the next prompt you send.
+- **It adds what changed in the session to your own prompts.** When you send a
+  prompt, it adds, as context, what changed since Claude last looked: your
+  decisions and changes on the card, in the sidebar or with `/af`, experiments
+  that finished and the scores, a new experiment waiting, a question from the
+  agent, a limit or data issue that paused the session, and the end of the fit.
 - **It takes `1` or `2` as a decision.** While the card waits, a prompt that is
   only `1` or `2` approves or skips the experiment and is not sent to Claude.
 - **It turns down Claude's multiple-choice questions while the card waits.**
@@ -307,9 +310,8 @@ Both keep running after you close Claude Code, writing `host.log` and
 `predict.log` in the session's folder. Stop a session with `/af stop` (or
 `autofit stop`); it finishes with the best model so far.
 
-Signing in saves
-the token to `~/.autofit/login_token`, readable by you only; `TABPFN_TOKEN`, when
-set, is used before it.
+Signing in saves the token to `~/.autofit/login_token`, readable by you only;
+`TABPFN_TOKEN`, when set, is used before it.
 
 To uninstall, run `/plugin uninstall autofit@priorlabs`. Autofit's own files stay
 in `~/.autofit` (sessions, feedback zips, the saved token and the `autofit`
