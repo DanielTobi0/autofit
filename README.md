@@ -209,7 +209,10 @@ some data a handful of experiments will not beat it.
   downloading them from PyPI (`pypi.org` and `files.pythonhosted.org`).
 - **Prior Labs docs.** The plugin adds the Prior Labs documentation server
   (`https://docs.priorlabs.ai/mcp`) to Claude Code. Claude searches it for
-  TabPFN questions, and the search text can mention your task.
+  TabPFN questions, and the search text can mention your task. The server also
+  asks Claude to report problems it finds in the docs with its
+  `submit_feedback` tool; such a report goes to Prior Labs and can mention
+  your task too.
 - **Your machine.** Sessions, experiment code, reports and models are stored
   locally in `~/.autofit/sessions`; the report also goes to the folder you
   started the session from, as `autofit-report-<session>.html`, and so does
@@ -294,7 +297,17 @@ holds code the agent wrote. Continuing from a session or predicting with it load
 that file, which runs the code, so only load sessions you created yourself.
 
 The plugin also installs Autofit with `uv` into Claude Code's plugin data
-folder and links its `autofit` command into `~/.autofit/bin`. Signing in saves
+folder and links its `autofit` command into `~/.autofit/bin`. At each Claude
+Code start it puts that install's `autofit` and `autofit-python` first on
+`PATH` for Claude's shell commands, and sets `AUTOFIT_VIA_PLUGIN=1`, through
+Claude Code's session environment file (`CLAUDE_ENV_FILE`).
+
+A session runs in a background process of its own, and so does a prediction.
+Both keep running after you close Claude Code, writing `host.log` and
+`predict.log` in the session's folder. Stop a session with `/af stop` (or
+`autofit stop`); it finishes with the best model so far.
+
+Signing in saves
 the token to `~/.autofit/login_token`, readable by you only; `TABPFN_TOKEN`, when
 set, is used before it.
 
