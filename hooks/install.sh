@@ -14,16 +14,17 @@
 # session-start hook removes the others once nothing runs from them.
 #
 # Sets `install` (its folder) and `bin` (`autofit` and `autofit-python` alone, for
-# PATH); `current_venv` sets `venv` (the environment in use, a path that does
-# not exist before the first install) and `stamp` (what it was installed from).
+# PATH); `current_venv` sets `venv` (the environment in use) and `stamp` (what it
+# was installed from).
 
 install="$data/installs/$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"
 bin="$install/bin"
 
-# (`|| venv=`: callers with `set -e` source this too.)
+# Without `current`, `venv`: the environment of an install made before
+# environments were swapped in, kept in use until a new one is complete, and a
+# path that does not exist before the first install.
 current_venv() {
-    venv="$(cat "$install/current" 2>/dev/null)" || venv=
-    venv="$install/${venv:-venv-none}"
+    venv="$install/$(cat "$install/current" 2>/dev/null || echo venv)"
     stamp="$venv/autofit-installed"
 }
 current_venv
@@ -38,6 +39,13 @@ outdated() {
     current_venv
     [ ! -x "$venv/bin/autofit" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$(source_line)" ] ||
         [ -n "$(find "$root/src" -newer "$stamp" -print -quit 2>/dev/null)" ]
+}
+
+# Whether the install has an environment that works, current or not: a rebuild
+# that failed keeps the one before.
+usable() {
+    current_venv
+    [ -x "$venv/bin/autofit" ]
 }
 
 # The marker of a setup still installing, in the install folder `$1` (this one by
@@ -72,7 +80,7 @@ wrapper() {
     failed="Installing Autofit for $root failed: see $install/setup.log"
     printf '#!/bin/sh\ninstall=%s\n' "$(quoted "$install")"
     printf 'current="$(cat "$install/current" 2>/dev/null)"\n'
-    printf 'program="$install/${current:-venv-none}/bin/"%s\n' "$(quoted "$2")"
+    printf 'program="$install/${current:-venv}/bin/"%s\n' "$(quoted "$2")"
     printf 'if [ -x "$program" ]; then exec "$program" "$@"; fi\n'
     printf 'if [ -f "$install/setup.log" ] && [ -z "$(find "$install/installing" -mmin -5 2>/dev/null)" ]; then\n'
     printf '    why=%s; json=%s\n' "$(quoted "$1: $failed")" "$(quoted "$(error_json "$failed" false)")"

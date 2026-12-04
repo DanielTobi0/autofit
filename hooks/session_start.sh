@@ -38,7 +38,6 @@ gone = [
 if gone:
     sys.exit("missing files: " + ", ".join(gone[:5]))
 import autofit.session.cli, autofit.session.mcp_server'
-swapped=""
 
 # The conversation this Claude Code is in now, for the feedback zip of
 # `export_feedback`: the MCP server keeps the conversation id it started with,
@@ -64,11 +63,21 @@ done
 # Whether a process runs from a venv in folder `$1`, or from the venv `$1`: a
 # server or a fit still running keeps the install of a folder that is gone, and
 # an environment no longer in use.
-# (`ps` first, alone: a `grep` started beside it would list the path itself.)
+# (`ps` first, alone: a `grep` started beside it would list the path itself.) A
+# `ps` that fails counts as something running: nothing is removed then.
 runs_from() {
-    processes="$(ps -A -ww -o args= 2>/dev/null)"
+    processes="$(ps -A -ww -o args= 2>/dev/null)" || return 0
     printf '%s\n' "$processes" | grep -qF -- "$1/"
 }
+
+# An install made before environments were swapped in: its stamp moves into its
+# `venv`, which install.sh uses while there is no `current`, so that environment
+# stays in use until a new one is complete. `mv` keeps the stamp's time, which
+# `outdated` compares with the sources.
+if [ -f "$install/installed" ]; then
+    [ -f "$install/current" ] || mv -f "$install/installed" "$install/venv/autofit-installed" 2>/dev/null
+    rm -f "$install/installed"
+fi
 
 # `autofit` and `autofit-python` of this install, first on PATH for this session's
 # shell commands, even before it is installed (or when that failed): they fail
@@ -150,13 +159,19 @@ else
                         problems="Autofit installed with files missing; see $install/setup.log."
                     fi
                     if [ -z "$problems" ]; then
+                        # `previous`: the one a command may have read from
+                        # `current` a moment before (the cleanup below).
                         source_line >"$new/autofit-installed"
+                        printf '%s\n' "${venv##*/}" >"$install/previous.$$" &&
+                            mv -f "$install/previous.$$" "$install/previous"
                         printf '%s\n' "${new##*/}" >"$install/current.$$" &&
                             mv -f "$install/current.$$" "$install/current"
                         current_venv
-                        swapped=true
                     else
                         rm -rf "$new"
+                        if usable; then
+                            problems="$problems The install before stays in use."
+                        fi
                     fi
                 fi
             fi
@@ -164,17 +179,23 @@ else
         fi
     fi
     # The environments this install no longer uses, once nothing runs from them
-    # (`venv`: one made before environments were swapped in). Not in the run that
-    # just swapped one in, where a command may have read `current` a moment
-    # before, nor one made in the last 10 minutes: another setup may be building it.
-    if [ -z "$swapped" ]; then
-        for old in "$install"/venv-* "$install/venv"; do
-            if [ -d "$old" ] && [ "$old" != "$venv" ] &&
-                [ -n "$(find "$old" -maxdepth 0 -mmin +10 2>/dev/null)" ] && ! runs_from "$old"; then
+    # (`venv`: one made before environments were swapped in). None while a setup
+    # installs, which may be building one, nor one made in the last 10 minutes;
+    # and not `previous` in the 5 minutes after `current` changed, where a command
+    # may have read `current` a moment before. `ps` sees this machine only: a
+    # home folder shared by several machines can lose an environment that a
+    # server on another one still runs from.
+    if ! installing; then
+        current_venv
+        previous="$install/$(cat "$install/previous" 2>/dev/null)"
+        switched="$(find "$install/current" -mmin -5 2>/dev/null)"
+        for old in "$install"/venv*; do
+            [ -d "$old" ] && [ "$old" != "$venv" ] || continue
+            [ -n "$switched" ] && [ "$old" = "$previous" ] && continue
+            if [ -n "$(find "$old" -maxdepth 0 -mmin +10 2>/dev/null)" ] && ! runs_from "$old"; then
                 rm -rf "$old" 2>/dev/null
             fi
         done
-        [ -d "$install/venv" ] || rm -f "$install/installed"
     fi
     # The user's own shell gets the last session's install, once it works.
     if [ -x "$venv/bin/autofit" ]; then
