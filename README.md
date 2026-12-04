@@ -244,6 +244,51 @@ shell you started Claude Code from. Text in your table reaches the agent too,
 so a table you do not trust could try to steer it. Run Autofit on data you
 trust, from a shell without unrelated secrets.
 
+### How the agent's Claude Code is started
+
+Autofit starts its agent as a separate `claude -p` process in the session's
+folder, with these options:
+
+- `--tools` and `--allowedTools` set to `Bash`, `Read`, `Edit`, `Write`, `Grep`
+  and `Glob`, and `--permission-mode dontAsk`: the agent can use only these
+  tools, and uses them without asking you. Any other tool is refused.
+- `--setting-sources ""` and `--strict-mcp-config`: none of your own Claude Code
+  settings apply to it. That covers your hooks, plugins, `CLAUDE.md` files and
+  MCP servers, and also your permission allow and deny rules.
+- `--settings` with two hooks of Autofit's own. Before each shell command, one
+  closes the command's input and caps its timeout, except for experiment runs.
+  After each tool call, the other hands the agent the messages you send it.
+- `--no-session-persistence`: the agent's conversation is not saved to Claude
+  Code's history.
+
+It runs with your environment, plus Autofit's Python first on `PATH`, longer
+shell timeouts for experiment runs, and Claude Code's background tasks turned
+off. Its shell is not sandboxed: it can reach the network and install packages
+like any command you run yourself. The agent is told to work only in the
+session's folder, but nothing enforces that.
+
+### What the plugin does in your Claude Code
+
+Besides the sidebar, the footer label, the approval card and `/af`, the plugin's
+hooks module (`hooks/register.ts`) acts in your conversation while a session
+this conversation started or follows is running:
+
+- **It sends prompts for you.** When Claude is idle and your prompt is empty, it
+  submits a prompt that starts with `Autofit <session>:` and gives the news: an
+  experiment waiting for your approval (after 5 seconds), new scores, a
+  question from the agent, a usage limit, a problem found in the data, or the
+  end of the session. Without an approval rule, that prompt tells Claude not
+  to approve or skip for you. With a rule (`/af approval`), it tells Claude to
+  approve a waiting experiment only if it clearly fits your rule, and to ask you
+  otherwise.
+- **It adds the same news to your own prompts**, as context Claude sees with
+  the next prompt you send.
+- **It takes `1` or `2` as a decision.** While the card waits, a prompt that is
+  only `1` or `2` approves or skips the experiment and is not sent to Claude.
+- **It turns down Claude's multiple-choice questions while the card waits.**
+  Their numbered options would clash with the card's `1` and `2`, so Claude
+  asks in plain words instead.
+
 Each experiment's fitted pipeline is saved as `pipeline.pkl` (cloudpickle) and
 holds code the agent wrote. Continuing from a session or predicting with it loads
 that file, which runs the code, so only load sessions you created yourself.
