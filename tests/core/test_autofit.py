@@ -456,16 +456,18 @@ def test__experiment_model__member_kept_other_fit_alone(tmp_path: Path) -> None:
     X_prep, y_prep, af.train_target_ = af._prepare_data(X, y)
     af._load_and_retrain(tmp_path, X_prep, y_prep)
 
-    member, member_refit = af.experiment_model("001_baseline", None, None)
-    other, other_refit = af.experiment_model("003_other", X, y)
+    member = af.experiment_model("001_baseline")
+    other = af.experiment_model("003_other", X, y)
 
     assert set(af.fitted_pipelines_) == {"001_baseline", "002_member"}
-    assert not member_refit and other_refit
     assert member.best_pipeline_ is af.fitted_pipelines_["001_baseline"]
+    assert other.fitted_pipelines_ == {"003_other": other.best_pipeline_}
     assert member.ensemble_pipelines_ == other.ensemble_pipelines_ == []
     assert len(af.ensemble_pipelines_) == 2  # the final model stays as it was
     assert other.predict(X).tolist() == [1] * 5
     assert member.predict(X).tolist() == [0] * 5
+    with pytest.raises(ValueError, match="needs the training rows"):
+        af.experiment_model("003_other")
 
 
 def test__predict__ensemble_member_crashes_on_unseen_test_rows__raises(

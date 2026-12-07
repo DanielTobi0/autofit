@@ -391,7 +391,7 @@ def test__experiment_model__cut_points__fit_on_the_experiment_s_own_predictions(
     X_prep, y_prep, af.train_target_ = af._prepare_data(X, y)
     af._load_and_retrain(session, X_prep, y_prep)
 
-    base, refit = af.experiment_model("001_baseline", X, y)
+    base = af.experiment_model("001_baseline", X, y)
 
     own = fit_final_postprocess(
         session,
@@ -401,31 +401,9 @@ def test__experiment_model__cut_points__fit_on_the_experiment_s_own_predictions(
         target="target",
         task="regression",
     )
-    assert refit  # not in the final model, which is 002_plain alone
+    assert "001_baseline" not in af.fitted_pipelines_  # 002_plain alone
     assert base.postprocess_state_ == own != af.postprocess_state_
     assert base.predict(X).tolist() == y.tolist() == af.predict(X).tolist()
-
-
-def test__experiment_model__no_out_of_fold_predictions__no_post_processing(
-    tmp_path: Path,
-) -> None:
-    session, X, y = _graded_session(tmp_path)
-    exp = session / "002_plain"
-    exp.mkdir()
-    with open(exp / "pipeline.pkl", "wb") as f:
-        cloudpickle.dump(Pipeline([("model", _Squeezed(squeeze=1.0))]), f)
-    record = {"name": "plain", "status": "success", "dir": str(exp)}
-    with open(session / "experiments.jsonl", "a") as f:
-        f.write(json.dumps(record | {"metrics": {"score": 0.0}}) + "\n")
-    af = Autofit(task="regression", metric="qwk", postprocess="cut_points")
-    af.metric_, af.session_dir_ = "qwk", str(session)
-    X_prep, y_prep, af.train_target_ = af._prepare_data(X, y)
-    af._load_and_retrain(session, X_prep, y_prep)
-
-    plain, refit = af.experiment_model("002_plain", X, y)
-
-    assert refit and plain.postprocess_step_ is None
-    assert af.postprocess_step_ is not None  # the final model keeps its step
 
 
 def test__qwk__a_true_grade_the_training_target_lacks__refused() -> None:

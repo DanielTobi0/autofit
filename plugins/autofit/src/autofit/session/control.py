@@ -1708,21 +1708,14 @@ def _score_cell(value: object) -> str:
 
 
 def _experiment_notes(used: list[dict]) -> list[str]:
-    """What to know about experiments' models: fit just now, no post-processing."""
-    notes = []
+    """What to know about experiments' models: the ones fit just now."""
     fit_now = [u["experiment"] for u in used if u.get("fit_now")]
-    if fit_now:
-        notes.append(
-            f"Fit on all training rows now and saved for the next use: "
-            f"{', '.join(fit_now)}."
-        )
-    without = [u["experiment"] for u in used if u.get("postprocess") is False]
-    if without:
-        notes.append(
-            f"The session's post-processing step is not applied to "
-            f"{', '.join(without)}: no out-of-fold predictions to fit it on."
-        )
-    return notes
+    if not fit_now:
+        return []
+    return [
+        f"Fit on all training rows now and saved for the next use: "
+        f"{', '.join(fit_now)}."
+    ]
 
 
 def _use(

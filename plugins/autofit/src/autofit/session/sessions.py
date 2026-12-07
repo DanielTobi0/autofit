@@ -411,10 +411,8 @@ def _source_hash() -> str:
 
 
 def _versions_file(model_file: str) -> str:
-    """The file of a saved model's versions: `model-004_x.versions.json` for one."""
-    if model_file == "model.pkl":
-        return MODEL_VERSIONS
-    return f"{Path(model_file).stem}.versions.json"
+    """The file of a saved model's versions: `model_versions.json` for `model.pkl`."""
+    return f"{Path(model_file).stem}_versions.json"
 
 
 def write_model_versions(

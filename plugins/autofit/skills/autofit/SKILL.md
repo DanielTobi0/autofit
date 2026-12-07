@@ -1168,8 +1168,7 @@ numbers from it as they are.
   `predict` with `experiment` writes that experiment's predictions to their own
   file. An experiment outside the final model is fit on all rows first (one
   TabPFN fit, so it takes a moment and uses TabPFN tokens) and kept for the next
-  use; say so the first time. When the session has a post-processing step and
-  the result says it is not applied to an experiment, tell the user.
+  use; say so the first time.
 - With lookup tables, both use the tables the session was fit with, unless you
   pass `tables` (CLI: `--table`): newer versions of every one of them, by the
   same names (orders placed since). Ask the user which they want when the new

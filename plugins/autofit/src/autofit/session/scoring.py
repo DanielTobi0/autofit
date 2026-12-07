@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Callable
 
@@ -82,13 +83,13 @@ def predict_csv(
     final model (`experiment_model`).
     """
     model = load_model(session_dir)
-    used = None
-    if experiment is not None:
-        model, used = experiment_model(session_dir, model, experiment)
     X_train, _, training_tables = _training(session_dir)
     new_tables = _lookup_tables(tables, training_tables)
     df = pd.read_csv(data)
     X, dropped = _features(session_dir, df, X_train)
+    used = None
+    if experiment is not None:  # after the checks of the data: it may take a fit
+        model, used = experiment_model(session_dir, model, experiment)
     features = {MAIN_TABLE: X, **new_tables} if new_tables else X
     out = pd.DataFrame(index=X.index)
     if model.task == "regression":
@@ -120,57 +121,76 @@ def experiment_model(
     `ref` is its number, name or folder name. The final model's own pipeline
     for it when it fit one (its best experiment, an ensemble member);
     otherwise `model-<experiment>.pkl`, saved by an earlier call with this
-    model, or fit now on the session's training rows and saved. The
-    post-processing step, when the session has one, is fit for the experiment
-    on its out-of-fold predictions; `postprocess` says whether it applies.
+    model, or fit now on the session's training rows and saved (`fit_now`).
+    The post-processing step, when the session has one, is fit for the
+    experiment on its own out-of-fold predictions.
     """
     key = successful_experiment(Path(model.session_dir_), ref)
+    if key in model.fitted_pipelines_:
+        return model.experiment_model(key), {"experiment": key, "fit_now": False}
     path = Path(session_dir) / f"model-{key}.pkl"
-    fit_now = False
-    if key in (getattr(model, "fitted_pipelines_", None) or {}):
-        single, _ = model.experiment_model(key, None, None)
-    elif _saved_model_fresh(session_dir, path):
-        with open(path, "rb") as f:
-            single = cloudpickle.load(f)  # written below, by an earlier call
-    else:
-        with open(Path(session_dir) / "train.pkl", "rb") as f:
-            X, y = cloudpickle.load(f)  # written by the session's host
-        single, fit_now = model.experiment_model(key, X, y)
-        _save_model(session_dir, path, single)
-    info = {"experiment": key, "fit_now": fit_now}
-    if getattr(model, "postprocess_step_", None) is not None:
-        info["postprocess"] = getattr(single, "postprocess_step_", None) is not None
-    return single, info
+    single = _load_saved_model(session_dir, path)
+    if single is not None:
+        return single, {"experiment": key, "fit_now": False}
+    source = _model_stat(session_dir)
+    with open(Path(session_dir) / "train.pkl", "rb") as f:
+        X, y = cloudpickle.load(f)  # written by the session's host
+    single = model.experiment_model(key, X, y)
+    _save_model(session_dir, path, single, source)
+    return single, {"experiment": key, "fit_now": True}
 
 
-def _saved_model_fresh(session_dir: str | Path, path: Path) -> bool:
-    """Whether a saved experiment model is from the current model and versions.
+def _model_stat(session_dir: str | Path) -> tuple[int, int] | None:
+    """`model.pkl`'s modification time and size: changed when it is saved again."""
+    try:
+        stat = (Path(session_dir) / "model.pkl").stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
 
-    A `model.pkl` saved since (a continued session) may have new lookup tables
-    or rows to predict; other versions may not load it as it was saved.
+
+def _load_saved_model(session_dir: str | Path, path: Path) -> object | None:
+    """A saved experiment model of the current model and versions, else None.
+
+    One older than `model.pkl` (a continued session: new lookup tables or rows
+    to predict), saved with other versions, or that does not load is fit again.
     """
     from autofit.session.sessions import check_model_versions
 
-    if not path.exists():
-        return False
     try:
         if path.stat().st_mtime < (Path(session_dir) / "model.pkl").stat().st_mtime:
-            return False
+            return None
         check_model_versions(session_dir, path.name)
-    except (OSError, ValueError):
-        return False
-    return True
+        with open(path, "rb") as f:
+            return cloudpickle.load(f)  # written by `_save_model`, an earlier call
+    except Exception:
+        return None
 
 
-def _save_model(session_dir: str | Path, path: Path, model: object) -> None:
-    """Save an experiment's model with its versions, as the host saves `model.pkl`."""
+def _save_model(
+    session_dir: str | Path,
+    path: Path,
+    model: object,
+    source: tuple[int, int] | None,
+) -> None:
+    """Save an experiment's model with its versions, as the host saves `model.pkl`.
+
+    Not when `model.pkl` was saved again during the fit (`source`, its stat
+    before): the experiment was fit for the model before it. Each save writes a
+    temporary file of its own, so two at once (MCP calls run in threads) do not
+    mix their bytes.
+    """
     from autofit.core import pickling
     from autofit.session.sessions import write_model_versions
 
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(pickling.dumps(model))
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as f:
+        f.write(pickling.dumps(model))
+    os.replace(f.name, path)
     write_model_versions(session_dir, path.name)
+    if _model_stat(session_dir) != source:
+        path.unlink(missing_ok=True)
 
 
 def _coerced(X: pd.DataFrame, X_train: pd.DataFrame) -> dict[str, int]:

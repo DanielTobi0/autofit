@@ -275,8 +275,42 @@ def test__score_csv__experiments__final_model_s_own_kept_others_fit_once(
     assert (fits_first, fits_second, len(fits) - fits_first - fits_second) == (1, 0, 1)
     assert second["experiments"] == [{**other, "fit_now": False}]
     assert (fitted / "model-002_fake_exp_1.pkl").exists()
-    assert (fitted / "model-002_fake_exp_1.versions.json").exists()
+    assert (fitted / "model-002_fake_exp_1_versions.json").exists()
     assert "experiments" not in scoring.score_csv(fitted, test)
+
+
+def test__experiment_model__saved_one_unreadable__fit_again(
+    fitted: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = scoring.load_model(fitted)
+    scoring.experiment_model(fitted, model, "2")
+    (fitted / "model-002_fake_exp_1.pkl").write_bytes(b"not a pickle")
+    fits = _count_fits(monkeypatch)
+
+    _, info = scoring.experiment_model(fitted, model, "2")
+
+    assert info["fit_now"] and len(fits) == 1
+    assert scoring.experiment_model(fitted, model, "2")[1]["fit_now"] is False
+
+
+def test__experiment_model__model_saved_again_during_the_fit__not_kept(
+    fitted: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = scoring.load_model(fitted)
+    retrain = Autofit._retrain
+
+    def meanwhile(self: Autofit, *args: object) -> object:
+        fitted_pipeline = retrain(self, *args)
+        with open(fitted / "model.pkl", "ab") as f:  # a continue saved a new one
+            f.write(b" ")
+        return fitted_pipeline
+
+    monkeypatch.setattr(Autofit, "_retrain", meanwhile)
+
+    single, info = scoring.experiment_model(fitted, model, "2")
+
+    assert info["fit_now"] and single.fitted_pipelines_.keys() == {"002_fake_exp_1"}
+    assert not (fitted / "model-002_fake_exp_1.pkl").exists()
 
 
 def test__score_csv__failed_or_unknown_experiment__refused_before_any_fit(
@@ -564,6 +598,9 @@ def test__metric_file__fit_continue_and_score__every_score_by_its_locked_copy(
             },
         )
         first = h.wait_for(lambda e: e["type"] in ("fit.result", "fit.error"))
+        # An experiment model of this model, which the next model replaces.
+        for name in ("model-002_x.pkl", "model-002_x_versions.json"):
+            (tmp_path / "session" / name).write_text("old")
         # The user's file changes; the session goes on with its own copy.
         metric.write_text(CALL_COST.replace("5 *", "50 *"))
         h.request({"type": "continue", "iterations": 1})
@@ -579,6 +616,7 @@ def test__metric_file__fit_continue_and_score__every_score_by_its_locked_copy(
     assert second["type"] == "fit.result", second.get("message")
 
     session = tmp_path / "session"
+    assert not list(session.glob("model-*"))
     exps = next((session / "work").glob("experiments*"))
     budget = json.loads((exps / "_budget.json").read_text())
     assert budget["metric"] == "call_cost" and budget["greater_is_better"] is False
@@ -681,7 +719,6 @@ def test__qwk_with_cut_points__fit_predict_and_score__grades_from_tuned_cut_poin
     )
     assert scored["tabpfn"] is not None
     # The baseline's model with its own cut points, as plain TabPFN has them.
-    assert scored["experiments"][0]["postprocess"] is True
     assert scored["experiments"][0]["score"] == pytest.approx(scored["tabpfn"])
     report = (exps / "report.html").read_text()
     assert "cut points between the grades" in report
@@ -774,8 +811,16 @@ def test__metric_file_with_its_own_step__predictions_and_score_use_its_labels(
     assert fitted["fitted"] == state and fitted["text"] is None  # the file's own
 
 
+@pytest.mark.parametrize(
+    ("experiment", "suffix"),
+    [(None, ".predictions.csv"), ("2", ".002_fake_exp_1.predictions.csv")],
+)
 def test__predict__background__own_process_then_wait_returns_predicted(
-    fitted: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fitted: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    experiment: str | None,
+    suffix: str,
 ) -> None:
     from autofit.session import control
 
@@ -784,12 +829,14 @@ def test__predict__background__own_process_then_wait_returns_predicted(
     monkeypatch.setenv("PYTHONPATH", here)
     new = churn_csv(tmp_path / "new.csv", n=30)
 
-    started = control.predict(fitted, new, background=True, session_root=tmp_path)
+    started = control.predict(
+        fitted, new, background=True, experiment=experiment, session_root=tmp_path
+    )
     waited = control.wait(fitted, timeout_s=120, poll_s=0.2, session_root=tmp_path)
     use = control.status(fitted, session_root=tmp_path)["use"]
 
     assert started["running"] and started["use_id"] == use["id"]
-    assert started["predictions"] == str(new.with_suffix(".predictions.csv"))
+    assert started["predictions"] == str(new.with_suffix(suffix))
     assert waited["woke"] == "predicted", (fitted / "predict.log").read_text()
     assert not use["running"] and "error" not in use and use["rows"] == 30
     assert len(pd.read_csv(use["predictions"])) == 30

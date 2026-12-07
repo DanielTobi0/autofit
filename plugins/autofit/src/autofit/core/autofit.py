@@ -953,41 +953,40 @@ class Autofit(BaseEstimator):
         return fitted
 
     def experiment_model(
-        self, experiment: str, X: Features, y: Target
-    ) -> tuple[Autofit, bool]:
+        self, experiment: str, X: Features | None = None, y: Target | None = None
+    ) -> Autofit:
         """A copy of this model that predicts with one experiment alone.
 
         `experiment` is a successful experiment's folder name. One this model
-        already fit (the best experiment, an ensemble member) keeps its fitted
-        pipeline; any other is fit on `X`, `y`, the rows this model was fit on,
-        as the final step fits the members. With a post-processing step, the
-        copy's is fit on the experiment's own out-of-fold predictions; without
-        them it has none (`postprocess_step_` None). Returns the copy and whether
-        it fit the experiment now.
+        already fit (`fitted_pipelines_`: the best experiment, the ensemble
+        members) keeps its fitted pipeline; any other is fit on `X`, `y`, the
+        rows this model was fit on, as the final step fits the members. With a
+        post-processing step, the copy's is fit on the experiment's own
+        out-of-fold predictions, which every successful experiment saved.
         """
         session_dir = Path(self.session_dir_)
         single = copy.copy(self)
-        pipeline = getattr(self, "fitted_pipelines_", {}).get(experiment)
-        refit = pipeline is None
-        if refit:
+        pipeline = self.fitted_pipelines_.get(experiment)
+        if pipeline is None:
+            if X is None or y is None:
+                raise ValueError(
+                    f"experiment {experiment} is not in the final model: "
+                    "fitting it needs the training rows"
+                )
             _importable(session_dir)
             loaded = self._load_pipeline(str(session_dir / experiment))
             X_prepared, y_prepared, _ = single._prepare_data(X, y)
             X_fit, y_fit = single._prepare_for_model(X_prepared, y_prepared)
             pipeline = single._retrain(loaded, X_fit, y_fit)
         single.best_pipeline_ = pipeline
+        # Its own pipeline only: a saved copy holds no other experiment's.
         single.fitted_pipelines_ = {experiment: pipeline}
         single.ensemble_pipelines_, single.ensemble_weights_ = [], []
-        single.postprocess_state_ = None
         if getattr(self, "postprocess_step_", None) is not None:
-            oof = "oof_preds.npy" if self.task == "regression" else "oof_probas.npy"
-            if (session_dir / experiment / oof).exists():
-                single.postprocess_state_ = single._fit_postprocess(
-                    session_dir, {experiment: 1}
-                )
-            else:
-                single.postprocess_step_ = None
-        return single, refit
+            single.postprocess_state_ = single._fit_postprocess(
+                session_dir, {experiment: 1}
+            )
+        return single
 
     def _fit_postprocess(self, session_dir: Path, weights: dict[str, float]) -> object:
         """The post-processing step's state for the experiments in `weights`."""
