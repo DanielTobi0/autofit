@@ -95,7 +95,7 @@ yours.
   change between releases; Autofit is tested with Claude Code 2.1.328.
 - [uv](https://docs.astral.sh/uv/) 0.11 or newer. Run `uv self update` if yours is
   older, or update it the way you installed it (for example `brew upgrade uv`).
-- A Prior Labs account for the TabPFN API, at
+- A free Prior Labs account for the TabPFN API, at
   [platform.priorlabs.ai](https://platform.priorlabs.ai). You sign in from
   Claude Code after the install, or set `TABPFN_TOKEN` to an
   [API key](https://platform.priorlabs.ai/account/api-keys).
