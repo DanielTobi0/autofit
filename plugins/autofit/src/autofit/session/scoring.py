@@ -3,22 +3,27 @@
 Both run in the caller's process; the model calls the TabPFN API, so they need
 the TabPFN token (`TABPFN_TOKEN` or the one `autofit login` saved). The test set
 is the user's own, given after the fit, so the loop never saw it. `score` reports
-the session's metric on it for the final model and for plain TabPFN (the
-session's baseline pipeline, refit on the same training rows): two numbers, no
-verdict.
+the session's metric on it for the final model, for plain TabPFN (the session's
+baseline pipeline, fit on the same training rows) and for any experiments the
+user picks: numbers, no verdict.
+
+An experiment's model is the final model with that experiment's pipeline alone
+(`Autofit.experiment_model`). The final model fit its best experiment and its
+ensemble members on all rows already; any other experiment is fit on demand and
+saved as `model-<experiment>.pkl` in the session's folder, so the next use
+reuses it.
 """
 
 from __future__ import annotations
 
-import copy
 import json
+import os
 from pathlib import Path
 from typing import Callable
 
 import cloudpickle
 import numpy as np
 import pandas as pd
-from sklearn.base import clone
 
 from autofit.core.data import canonical_target
 from autofit.core.evaluate import (
@@ -26,6 +31,14 @@ from autofit.core.evaluate import (
     _resolve_metric,
     class_labels,
     session_metric,
+)
+from autofit.records import (
+    FINAL_MODEL_FILE,
+    experiment_dir_name,
+    greater_is_better,
+    read_budget,
+    read_json,
+    read_records,
 )
 from autofit.session.sessions import MAIN_TABLE
 
@@ -53,6 +66,7 @@ def predict_csv(
     output: str | Path | None = None,
     *,
     tables: dict[str, str] | None = None,
+    experiment: str | None = None,
 ) -> dict:
     """Predict every row of a CSV; write the predictions next to it (or `output`).
 
@@ -63,9 +77,14 @@ def predict_csv(
     prediction. Values the model reads as missing because they are not numbers
     in a column that was numeric at fit are counted per column in
     `coerced_to_missing`. `tables` are new versions of the session's lookup
-    tables, by name and CSV path (see `_lookup_tables`).
+    tables, by name and CSV path (see `_lookup_tables`). With `experiment` (its
+    number, name or folder), that experiment's model predicts instead of the
+    final model (`experiment_model`).
     """
     model = load_model(session_dir)
+    used = None
+    if experiment is not None:
+        model, used = experiment_model(session_dir, model, experiment)
     X_train, _, training_tables = _training(session_dir)
     new_tables = _lookup_tables(tables, training_tables)
     df = pd.read_csv(data)
@@ -81,14 +100,77 @@ def predict_csv(
             out[f"proba_{label}"] = proba[:, i]
     # A column named like an output one (an earlier predictions file) is left out.
     out = pd.concat([df[[c for c in dropped if c not in out.columns]], out], axis=1)
-    path = Path(output) if output else default_output(data)
+    key = used["experiment"] if used else None
+    path = Path(output) if output else default_output(data, key)
     out.to_csv(path, index=False)
     return {
         "rows": len(out),
         "predictions": str(path.resolve()),
+        **({"experiment": used} if used else {}),
         "dropped_columns": dropped,
         "coerced_to_missing": _coerced(X, X_train),
     }
+
+
+def experiment_model(
+    session_dir: str | Path, model: object, ref: object
+) -> tuple[object, dict]:
+    """The model of one experiment that succeeded, and what to know about it.
+
+    `ref` is its number, name or folder name. The final model's own pipeline
+    for it when it fit one (its best experiment, an ensemble member);
+    otherwise `model-<experiment>.pkl`, saved by an earlier call with this
+    model, or fit now on the session's training rows and saved. The
+    post-processing step, when the session has one, is fit for the experiment
+    on its out-of-fold predictions; `postprocess` says whether it applies.
+    """
+    key = successful_experiment(Path(model.session_dir_), ref)
+    path = Path(session_dir) / f"model-{key}.pkl"
+    fit_now = False
+    if key in (getattr(model, "fitted_pipelines_", None) or {}):
+        single, _ = model.experiment_model(key, None, None)
+    elif _saved_model_fresh(session_dir, path):
+        with open(path, "rb") as f:
+            single = cloudpickle.load(f)  # written below, by an earlier call
+    else:
+        with open(Path(session_dir) / "train.pkl", "rb") as f:
+            X, y = cloudpickle.load(f)  # written by the session's host
+        single, fit_now = model.experiment_model(key, X, y)
+        _save_model(session_dir, path, single)
+    info = {"experiment": key, "fit_now": fit_now}
+    if getattr(model, "postprocess_step_", None) is not None:
+        info["postprocess"] = getattr(single, "postprocess_step_", None) is not None
+    return single, info
+
+
+def _saved_model_fresh(session_dir: str | Path, path: Path) -> bool:
+    """Whether a saved experiment model is from the current model and versions.
+
+    A `model.pkl` saved since (a continued session) may have new lookup tables
+    or rows to predict; other versions may not load it as it was saved.
+    """
+    from autofit.session.sessions import check_model_versions
+
+    if not path.exists():
+        return False
+    try:
+        if path.stat().st_mtime < (Path(session_dir) / "model.pkl").stat().st_mtime:
+            return False
+        check_model_versions(session_dir, path.name)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _save_model(session_dir: str | Path, path: Path, model: object) -> None:
+    """Save an experiment's model with its versions, as the host saves `model.pkl`."""
+    from autofit.core import pickling
+    from autofit.session.sessions import write_model_versions
+
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(pickling.dumps(model))
+    os.replace(tmp, path)
+    write_model_versions(session_dir, path.name)
 
 
 def _coerced(X: pd.DataFrame, X_train: pd.DataFrame) -> dict[str, int]:
@@ -184,11 +266,13 @@ def score_csv(
     test: str | Path,
     *,
     tables: dict[str, str] | None = None,
+    experiments: list[str] | None = None,
 ) -> dict:
     """The session's metric on a labeled test set: final model and plain TabPFN.
 
     `tables` are new versions of the lookup tables, as for `predict_csv`. Plain
-    TabPFN reads the test set alone.
+    TabPFN reads the test set alone. `experiments` (numbers, names or folders)
+    are scored too, each by its own model (`experiment_model`), on the same rows.
     """
     model = load_model(session_dir)
     meta = _meta(session_dir)
@@ -202,17 +286,42 @@ def score_csv(
     new_tables = _lookup_tables(tables, training_tables)
     X, dropped = _features(session_dir, df.drop(columns=[target]), X_train)
     features = {MAIN_TABLE: X, **new_tables} if new_tables else X
-    baseline = _baseline_model(model, X_train, y_train)
+    # Every experiment resolves before any fit: a wrong one fails fast.
+    session = Path(model.session_dir_)
+    for ref in experiments or []:
+        successful_experiment(session, ref)
+    baseline, _ = experiment_model(session_dir, model, _baseline_dir(session))
     metric, custom_metric_path = session_metric(model.session_dir_)
     fn, _ = _resolve_metric(metric, custom_metric_path)
+    picked = []
+    for ref in experiments or []:
+        single, info = experiment_model(session_dir, model, ref)
+        picked.append({**info, "score": _score(single, fn, features, y, y_train)})
+    final = read_json(session / FINAL_MODEL_FILE)
     return {
         "metric": metric,
+        "greater_is_better": greater_is_better(read_budget(session), metric),
         "rows": len(y),
+        "final_model": list(final.get("weights") or [final.get("best")])
+        if final
+        else None,
         "autofit": _score(model, fn, features, y, y_train),
         "tabpfn": _score(baseline, fn, X, y, y_train),
+        **({"experiments": picked} if experiments else {}),
         "dropped_columns": dropped,
         "coerced_to_missing": _coerced(X, X_train),
     }
+
+
+def successful_experiment(session: Path, ref: object) -> str:
+    """The folder of an experiment that succeeded; ValueError for any other."""
+    key = experiment_dir_name(session, ref)
+    status = {Path(r["dir"]).name: r.get("status") for r in read_records(session)}
+    if status.get(key) != "success":
+        raise ValueError(
+            f"experiment {key} did not succeed ({status.get(key)}): it has no model"
+        )
+    return key
 
 
 def _check_labels(model: object, y: pd.Series) -> None:
@@ -225,32 +334,13 @@ def _check_labels(model: object, y: pd.Series) -> None:
         raise ValueError(f"the test set has labels the model never saw: {unknown}")
 
 
-def _baseline_model(model: object, X: pd.DataFrame, y: pd.Series) -> object:
-    """Plain TabPFN as the session ran it: its baseline pipeline, refit on X, y.
-
-    A copy of the final model with the baseline as its only pipeline, so test rows
-    go through the same input handling for both scores.
-    """
-    session = Path(model.session_dir_)
-    record = next(
-        r
-        for r in _records(session)
+def _baseline_dir(session: Path) -> str:
+    """Plain TabPFN as the session ran it: its successful baseline's folder."""
+    return next(
+        Path(r["dir"]).name
+        for r in read_records(session)
         if r.get("name") == "baseline" and r.get("status") == "success"
     )
-    with open(Path(record["dir"]) / "pipeline.pkl", "rb") as f:
-        pipeline = cloudpickle.load(f)  # written by the session's own loop
-    base = copy.copy(model)
-    X_prepared, y_prepared, _ = base._prepare_data(X, y)
-    X_fit, y_fit = base._prepare_for_model(X_prepared, y_prepared)
-    base.best_pipeline_ = clone(pipeline).fit(X_fit, y_fit)
-    base.ensemble_pipelines_, base.ensemble_weights_ = [], []
-    if getattr(base, "postprocess_step_", None) is not None:
-        # Its own step, fit on its own out-of-fold predictions, as the final
-        # model's is on the final model's.
-        base.postprocess_state_ = base._fit_postprocess(
-            session, {Path(record["dir"]).name: 1}
-        )
-    return base
 
 
 def _score(
@@ -286,11 +376,10 @@ def _meta(session_dir: str | Path) -> dict:
         return {}
 
 
-def _records(session: Path) -> list[dict]:
-    lines = (session / "experiments.jsonl").read_text().splitlines()
-    return [json.loads(line) for line in lines if line.strip()]
+def default_output(data: str | Path, experiment: str | None = None) -> Path:
+    """Where `predict_csv` writes without an `output`: next to the data.
 
-
-def default_output(data: str | Path) -> Path:
-    """Where `predict_csv` writes without an `output`: next to the data."""
-    return Path(data).with_suffix(".predictions.csv")
+    An experiment's predictions name it, so they do not replace the final model's.
+    """
+    suffix = f".{experiment}" if experiment else ""
+    return Path(data).with_suffix(f"{suffix}.predictions.csv")

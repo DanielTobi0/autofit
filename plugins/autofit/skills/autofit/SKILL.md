@@ -1159,6 +1159,17 @@ numbers from it as they are.
 - When the user has a labeled test set and asks for it: `score_session` gives the
   session's metric on it for the final model and for plain TabPFN. Report both
   numbers, again without judging them.
+- When the user asks whether the final model is really better than an
+  experiment, or wants to compare it with one or two others before deploying,
+  offer to score those experiments next to it: `score_session` with
+  `experiments` (their numbers) scores each by its own model on the same rows,
+  and its `text` has the table. Show the table and report the numbers without
+  judging them. When the user asks for one experiment's model or predictions,
+  `predict` with `experiment` writes that experiment's predictions to their own
+  file. An experiment outside the final model is fit on all rows first (one
+  TabPFN fit, so it takes a moment and uses TabPFN tokens) and kept for the next
+  use; say so the first time. When the session has a post-processing step and
+  the result says it is not applied to an experiment, tell the user.
 - With lookup tables, both use the tables the session was fit with, unless you
   pass `tables` (CLI: `--table`): newer versions of every one of them, by the
   same names (orders placed since). Ask the user which they want when the new
@@ -1184,8 +1195,8 @@ numbers from it as they are.
 | `stop_session` | `autofit stop -s ID` |
 | `continue_session` | `autofit continue -s ID -n 5 --note "..."` |
 | `session_results` | `autofit results -s ID` |
-| `predict` | `autofit predict -s ID new.csv [-o out.csv] [--table NAME=PATH]...` |
-| `score_session` | `autofit score -s ID test.csv [--table NAME=PATH]...` |
+| `predict` | `autofit predict -s ID new.csv [-o out.csv] [--experiment 7] [--table NAME=PATH]...` |
+| `score_session` | `autofit score -s ID test.csv [--experiment 7]... [--table NAME=PATH]...` |
 | `check_setup` | `autofit doctor --tokens` |
 | `list_sessions` | `autofit sessions [--data data.csv] [--archived]` |
 | `name_session` | `autofit name -s ID "first try"` |

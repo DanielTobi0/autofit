@@ -410,13 +410,24 @@ def _source_hash() -> str:
     return digest.hexdigest()[:12]
 
 
-def write_model_versions(session_dir: str | Path) -> None:
-    """Record what the session's `model.pkl` was saved with, next to it."""
-    write_json(Path(session_dir) / MODEL_VERSIONS, model_versions())
+def _versions_file(model_file: str) -> str:
+    """The file of a saved model's versions: `model-004_x.versions.json` for one."""
+    if model_file == "model.pkl":
+        return MODEL_VERSIONS
+    return f"{Path(model_file).stem}.versions.json"
 
 
-def check_model_versions(session_dir: str | Path) -> None:
-    """Refuse a `model.pkl` saved with other versions than the ones here.
+def write_model_versions(
+    session_dir: str | Path, model_file: str = "model.pkl"
+) -> None:
+    """Record what a model in the session's folder was saved with, next to it."""
+    write_json(Path(session_dir) / _versions_file(model_file), model_versions())
+
+
+def check_model_versions(
+    session_dir: str | Path, model_file: str = "model.pkl"
+) -> None:
+    """Refuse a model (`model.pkl`) saved with other versions than the ones here.
 
     A pickle holds classes by reference and the agent's code by value: under
     another Python or other packages it may not load, or load and predict
@@ -425,7 +436,7 @@ def check_model_versions(session_dir: str | Path) -> None:
     that leaves `core` as it was loads the models of the ones before.
     """
     try:
-        saved = json.loads((Path(session_dir) / MODEL_VERSIONS).read_text())
+        saved = json.loads((Path(session_dir) / _versions_file(model_file)).read_text())
     except (OSError, json.JSONDecodeError):
         return
     here = model_versions()

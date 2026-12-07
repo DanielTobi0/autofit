@@ -229,10 +229,123 @@ def test__score_csv__unknown_label__error_before_the_baseline_refit(
     def refit(*args: object) -> None:
         raise AssertionError("refit before the labels were checked")
 
-    monkeypatch.setattr(scoring, "_baseline_model", refit)
+    monkeypatch.setattr(scoring, "experiment_model", refit)
 
     with pytest.raises(ValueError, match="never saw"):
         scoring.score_csv(fitted, test)
+
+
+def _count_fits(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The pipelines `Autofit._retrain` fits from now on, by their first step."""
+    fits: list[str] = []
+    retrain = Autofit._retrain
+
+    def counted(self: Autofit, pipeline: object, *args: object) -> object:
+        fits.append(pipeline.steps[0][0])
+        return retrain(self, pipeline, *args)
+
+    monkeypatch.setattr(Autofit, "_retrain", counted)
+    return fits
+
+
+def test__score_csv__experiments__final_model_s_own_kept_others_fit_once(
+    fitted: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The fake session's final model is its baseline alone; 002 is not in it.
+    test = churn_csv(tmp_path / "test.csv", n=300)
+    fits = _count_fits(monkeypatch)
+
+    first = scoring.score_csv(fitted, test, experiments=["1", "fake_exp_1"])
+    fits_first = len(fits)
+    second = scoring.score_csv(fitted, test, experiments=["002_fake_exp_1"])
+    fits_second = len(fits) - fits_first
+    (fitted / "model.pkl").touch()  # a model saved since: the saved one is stale
+    scoring.score_csv(fitted, test, experiments=["2"])
+
+    baseline, other = first["experiments"]
+    assert first["final_model"] == ["001_baseline"] and first["rows"] == 300
+    assert baseline == {
+        "experiment": "001_baseline",
+        "fit_now": False,
+        "score": first["autofit"],
+    }
+    assert first["tabpfn"] == first["autofit"]  # the same rows, the same model
+    assert other["experiment"] == "002_fake_exp_1" and other["fit_now"]
+    assert 0.5 < other["score"] <= 1
+    assert (fits_first, fits_second, len(fits) - fits_first - fits_second) == (1, 0, 1)
+    assert second["experiments"] == [{**other, "fit_now": False}]
+    assert (fitted / "model-002_fake_exp_1.pkl").exists()
+    assert (fitted / "model-002_fake_exp_1.versions.json").exists()
+    assert "experiments" not in scoring.score_csv(fitted, test)
+
+
+def test__score_csv__failed_or_unknown_experiment__refused_before_any_fit(
+    fitted: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test = churn_csv(tmp_path / "test.csv", n=50)
+    session = next((fitted / "work").glob("experiments*"))
+    (session / "004_broken").mkdir()
+    with open(session / "experiments.jsonl", "a") as f:
+        record = {
+            "name": "broken",
+            "status": "error",
+            "dir": str(session / "004_broken"),
+        }
+        f.write(json.dumps(record) + "\n")
+
+    def refit(*args: object) -> None:
+        raise AssertionError("fit before the experiments were checked")
+
+    monkeypatch.setattr(Autofit, "_retrain", refit)
+
+    with pytest.raises(ValueError, match="004_broken did not succeed"):
+        scoring.score_csv(fitted, test, experiments=["2", "broken"])
+    with pytest.raises(ValueError, match="no experiment '99'"):
+        scoring.score_csv(fitted, test, experiments=["99"])
+    with pytest.raises(ValueError, match="did not succeed"):
+        scoring.predict_csv(fitted, test, experiment="4")
+
+
+def test__predict_csv__experiment__its_predictions_in_a_file_naming_it(
+    fitted: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = churn_csv(tmp_path / "new.csv", n=40)
+    fits = _count_fits(monkeypatch)
+
+    out = scoring.predict_csv(fitted, new, experiment="fake_exp_2")
+    again = scoring.predict_csv(fitted, new, experiment="3")
+
+    path = Path(out["predictions"])
+    assert path.name == "new.003_fake_exp_2.predictions.csv"
+    assert not (tmp_path / "new.predictions.csv").exists()
+    assert out["experiment"] == {"experiment": "003_fake_exp_2", "fit_now": True}
+    assert again["experiment"]["fit_now"] is False and len(fits) == 1
+    predictions = pd.read_csv(path)
+    assert list(predictions.columns) == ["prediction", "proba_False", "proba_True"]
+    assert len(predictions) == 40
+
+
+def test__score__experiments__a_table_final_model_first_tabpfn_last(
+    fitted: Path, tmp_path: Path
+) -> None:
+    from autofit.session import control
+
+    test = churn_csv(tmp_path / "holdout.csv", n=60)
+
+    out = control.score(fitted, test, experiments=["2"], session_root=tmp_path)
+
+    lines = out["text"].splitlines()
+    assert lines[0] == "holdout.csv, 60 rows, roc_auc (higher is better)"
+    assert [line.split()[0] for line in lines[1:4]] == [
+        "final",
+        "002_fake_exp_1",
+        "plain",
+    ]
+    assert lines[1].startswith("final model (001)")
+    assert lines[2].endswith(f"{out['experiments'][0]['score']:.4f}")
+    assert lines[4] == (
+        "Fit on all training rows now and saved for the next use: 002_fake_exp_1."
+    )
 
 
 def test__predict_csv__text_in_a_numeric_column__counted_as_read_missing(
@@ -558,7 +671,7 @@ def test__qwk_with_cut_points__fit_predict_and_score__grades_from_tuned_cut_poin
 
     test = _grades_csv(tmp_path / "test.csv", n=120, seed=4)
     predicted = pd.read_csv(scoring.predict_csv(session, test)["predictions"])
-    scored = scoring.score_csv(session, test)
+    scored = scoring.score_csv(session, test, experiments=["1"])
     truth = pd.read_csv(test)["grade"]
     assert predicted["prediction"].dtype == np.int64
     assert set(predicted["prediction"]) <= {1, 2, 3, 4, 5}
@@ -567,6 +680,9 @@ def test__qwk_with_cut_points__fit_predict_and_score__grades_from_tuned_cut_poin
         qwk(truth, predicted["prediction"], None, y)
     )
     assert scored["tabpfn"] is not None
+    # The baseline's model with its own cut points, as plain TabPFN has them.
+    assert scored["experiments"][0]["postprocess"] is True
+    assert scored["experiments"][0]["score"] == pytest.approx(scored["tabpfn"])
     report = (exps / "report.html").read_text()
     assert "cut points between the grades" in report
     # What the final model's step was fit to: in the results and the report.

@@ -13,6 +13,8 @@ from pathlib import Path
 LOWER_IS_BETTER = {"rmse", "mae", "log_loss"}
 # What the fit built as the final model, in the experiments folder.
 FINAL_MODEL_FILE = "final_model.json"
+# An experiment's out-of-fold predictions: probabilities, or regression values.
+OOF_FILES = ("oof_probas.npy", "oof_preds.npy")
 
 
 def read_jsonl(path: str | Path) -> list[dict]:
@@ -49,6 +51,50 @@ def read_records(session_dir: str | Path) -> list[dict]:
         for r in read_jsonl(Path(session_dir) / "experiments.jsonl")
         if isinstance(r, dict)
     ]
+
+
+def experiment_dir_name(
+    session_dir: str | Path, ref: object, *, scored: bool = False
+) -> str:
+    """The folder name of an experiment that ran, by number, name or folder name.
+
+    Only an experiment with a record counts: one the user skipped, or one the
+    agent wrote and never ran, has a folder but no result. A name can belong to
+    a failed attempt and a later success; the success wins. With `scored`, only
+    an experiment with out-of-fold predictions (one the ensemble can use) is
+    accepted. Raises ValueError with the reason otherwise.
+    """
+    session = Path(session_dir)
+    text = str(ref).strip()
+    status = {
+        Path(r["dir"]).name: r.get("status")
+        for r in read_records(session)
+        if r.get("dir")
+    }
+    matches = []
+    for name in sorted(p.name for p in session.iterdir() if p.is_dir()):
+        number, _, rest = name.partition("_")
+        if text in (name, rest) or (
+            text.isdigit() and number.isdigit() and int(text) == int(number)
+        ):
+            matches.append(name)
+    ran = [m for m in matches if m in status]
+    if not ran and matches:
+        raise ValueError(
+            f"experiment {text!r} never ran (skipped, or not run yet): only "
+            "experiments with a result can be used"
+        )
+    if not ran:
+        raise ValueError(f"no experiment {text!r} in this session")
+    if scored:
+        usable = [m for m in ran if any((session / m / f).exists() for f in OOF_FILES)]
+        if not usable:
+            raise ValueError(
+                f"experiment {text!r} has no scored predictions to ensemble"
+            )
+        return usable[-1]
+    succeeded = [m for m in ran if status[m] == "success"]
+    return (succeeded or ran)[-1]
 
 
 def read_budget(session_dir: str | Path) -> dict:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import copy
 import json
 import shutil
 import tempfile
@@ -61,6 +62,18 @@ Target = pd.Series | pd.DataFrame
 PREDICT_PROGRESS: contextvars.ContextVar[Callable[[int, int], None] | None] = (
     contextvars.ContextVar("PREDICT_PROGRESS", default=None)
 )
+
+
+def _importable(session_dir: Path) -> None:
+    """Put the session and working dirs on sys.path, for agent-written helpers.
+
+    A pipeline's pickle can refer to modules the agent wrote there.
+    """
+    import sys
+
+    for p in [str(session_dir), str(session_dir.parent)]:
+        if p not in sys.path:
+            sys.path.insert(0, p)
 
 
 def _require_dataframe(X: object) -> None:
@@ -790,8 +803,6 @@ class Autofit(BaseEstimator):
 
         Raises RuntimeError when no usable pipeline exists in the session.
         """
-        import sys
-
         session_dir = Path(session_dir)
         log_path = session_dir / "experiments.jsonl"
         if not log_path.exists():
@@ -799,12 +810,7 @@ class Autofit(BaseEstimator):
                 f"No experiments.jsonl in session {session_dir} — the session "
                 f"produced no results to load."
             )
-
-        # Add working dir and session dir to sys.path so agent-created
-        # helper modules are importable during unpickling
-        for p in [str(session_dir), str(session_dir.parent)]:
-            if p not in sys.path:
-                sys.path.insert(0, p)
+        _importable(session_dir)
 
         records = []
         for line in log_path.read_text().strip().splitlines():
@@ -849,20 +855,6 @@ class Autofit(BaseEstimator):
         )
 
         X_for_model, y_for_model = self._prepare_for_model(X, y)
-        # The test set, for the steps' `unlabeled_rows()`: as the validation rows
-        # were in each fold. Without the fold column, like the training rows.
-        unlabeled = getattr(self, "unlabeled_", None)
-        if unlabeled is not None:
-            unlabeled, _ = _extract_fold_column(unlabeled)
-
-        def _retrain(pipeline: Pipeline) -> Pipeline:
-            fitted = clone(pipeline)
-            # The lookup tables passed to this fit, not the ones the session's
-            # experiments loaded.
-            self._update_pipeline_tables(fitted, getattr(self, "extra_tables_", {}))
-            with providing(unlabeled):
-                fitted.fit(X_for_model, y_for_model)
-            return fitted
 
         # No walk-down to a lower-ranked pipeline: scoring anything other than
         # the session's selected best would mislabel the result.
@@ -896,7 +888,7 @@ class Autofit(BaseEstimator):
             else:
                 what, pipeline = f"Ensemble pipeline {key}", members[key]
             try:
-                return _retrain(pipeline)
+                return self._retrain(pipeline, X_for_model, y_for_model)
             except Exception as e:
                 raise RuntimeError(f"{what} failed to retrain on full data.") from e
 
@@ -906,6 +898,8 @@ class Autofit(BaseEstimator):
         with ThreadPoolExecutor(max_workers=fit_workers(X_for_model.size)) as executor:
             fitted = dict(zip(keys, executor.map(_retrain_one, keys)))
         self.best_pipeline_ = fitted[best_exp_key]
+        # By experiment, for `experiment_model`: what this fit already fit.
+        self.fitted_pipelines_ = fitted
         self.ensemble_pipelines_ = []
         self.ensemble_weights_ = []
         if ensemble_info:
@@ -940,6 +934,60 @@ class Autofit(BaseEstimator):
                 default=str,
             )
         )
+
+    def _retrain(
+        self, pipeline: Pipeline, X_for_model: pd.DataFrame, y_for_model: Target
+    ) -> Pipeline:
+        """A fresh copy of an experiment's pipeline, fit on all the training rows."""
+        fitted = clone(pipeline)
+        # The lookup tables passed to this fit, not the ones the session's
+        # experiments loaded.
+        self._update_pipeline_tables(fitted, getattr(self, "extra_tables_", {}))
+        # The test set, for the steps' `unlabeled_rows()`: as the validation rows
+        # were in each fold. Without the fold column, like the training rows.
+        unlabeled = getattr(self, "unlabeled_", None)
+        if unlabeled is not None:
+            unlabeled, _ = _extract_fold_column(unlabeled)
+        with providing(unlabeled):
+            fitted.fit(X_for_model, y_for_model)
+        return fitted
+
+    def experiment_model(
+        self, experiment: str, X: Features, y: Target
+    ) -> tuple[Autofit, bool]:
+        """A copy of this model that predicts with one experiment alone.
+
+        `experiment` is a successful experiment's folder name. One this model
+        already fit (the best experiment, an ensemble member) keeps its fitted
+        pipeline; any other is fit on `X`, `y`, the rows this model was fit on,
+        as the final step fits the members. With a post-processing step, the
+        copy's is fit on the experiment's own out-of-fold predictions; without
+        them it has none (`postprocess_step_` None). Returns the copy and whether
+        it fit the experiment now.
+        """
+        session_dir = Path(self.session_dir_)
+        single = copy.copy(self)
+        pipeline = getattr(self, "fitted_pipelines_", {}).get(experiment)
+        refit = pipeline is None
+        if refit:
+            _importable(session_dir)
+            loaded = self._load_pipeline(str(session_dir / experiment))
+            X_prepared, y_prepared, _ = single._prepare_data(X, y)
+            X_fit, y_fit = single._prepare_for_model(X_prepared, y_prepared)
+            pipeline = single._retrain(loaded, X_fit, y_fit)
+        single.best_pipeline_ = pipeline
+        single.fitted_pipelines_ = {experiment: pipeline}
+        single.ensemble_pipelines_, single.ensemble_weights_ = [], []
+        single.postprocess_state_ = None
+        if getattr(self, "postprocess_step_", None) is not None:
+            oof = "oof_preds.npy" if self.task == "regression" else "oof_probas.npy"
+            if (session_dir / experiment / oof).exists():
+                single.postprocess_state_ = single._fit_postprocess(
+                    session_dir, {experiment: 1}
+                )
+            else:
+                single.postprocess_step_ = None
+        return single, refit
 
     def _fit_postprocess(self, session_dir: Path, weights: dict[str, float]) -> object:
         """The post-processing step's state for the experiments in `weights`."""

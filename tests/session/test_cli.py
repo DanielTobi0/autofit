@@ -497,6 +497,27 @@ def test__table__start_predict_and_score__by_name_to_control(
         main(["start", "x.csv", "--target", "y", "--table", "orders.csv"])
 
 
+def test__experiment__predict_one_score_several__to_control(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from autofit.session import control
+
+    seen: dict = {}
+
+    def run(*args: object, **kwargs: object) -> dict:
+        seen.update(kwargs)
+        return {"session_id": "abc123", "text": "the table"}
+
+    monkeypatch.setattr(control, "predict", run)
+    monkeypatch.setattr(control, "score", run)
+
+    main(["predict", "-s", "abc123", "new.csv", "--experiment", "7"])
+    main(["score", "-s", "abc123", "t.csv", "--experiment", "7", "--experiment", "9"])
+
+    assert seen["experiment"] == "7" and seen["experiments"] == ["7", "9"]
+    assert capsys.readouterr().out.splitlines()[-1] == "the table"
+
+
 def test__single__on_and_off__to_control_ensemble_and_shown_in_status(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

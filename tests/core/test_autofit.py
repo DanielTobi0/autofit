@@ -426,6 +426,48 @@ def test__load_and_retrain__ensemble_member_retrain_fails__raises(
     assert "cannot refit on full data" in str(excinfo.value.__cause__)
 
 
+def test__experiment_model__member_kept_other_fit_alone(tmp_path: Path) -> None:
+    af = Autofit(task="classification", shuffle=False)
+    af.metric_, af.session_dir_ = "roc_auc", str(tmp_path)
+    for name in ("001_baseline", "002_member"):
+        _write_pipeline(tmp_path / name)
+    _write_pipeline(
+        tmp_path / "003_other",
+        Pipeline([("model", DummyClassifier(strategy="constant", constant=1))]),
+    )
+    records = [
+        {"name": "baseline", "metrics": {"score": 0.5}},
+        {
+            "name": "member",
+            "metrics": {"score": 0.9},
+            "ensemble": {"weights": {"002_member": 0.5, "001_baseline": 0.5}},
+        },
+        {"name": "other", "metrics": {"score": 0.6}},
+    ]
+    names = ("001_baseline", "002_member", "003_other")
+    (tmp_path / "experiments.jsonl").write_text(
+        "".join(
+            json.dumps({**r, "status": "success", "dir": str(tmp_path / n)}) + "\n"
+            for r, n in zip(records, names)
+        )
+    )
+    X = pd.DataFrame({"a": [1.0, 2.0, 3.0, 4.0, 5.0]})
+    y = pd.Series([0, 0, 0, 1, 0])
+    X_prep, y_prep, af.train_target_ = af._prepare_data(X, y)
+    af._load_and_retrain(tmp_path, X_prep, y_prep)
+
+    member, member_refit = af.experiment_model("001_baseline", None, None)
+    other, other_refit = af.experiment_model("003_other", X, y)
+
+    assert set(af.fitted_pipelines_) == {"001_baseline", "002_member"}
+    assert not member_refit and other_refit
+    assert member.best_pipeline_ is af.fitted_pipelines_["001_baseline"]
+    assert member.ensemble_pipelines_ == other.ensemble_pipelines_ == []
+    assert len(af.ensemble_pipelines_) == 2  # the final model stays as it was
+    assert other.predict(X).tolist() == [1] * 5
+    assert member.predict(X).tolist() == [0] * 5
+
+
 def test__predict__ensemble_member_crashes_on_unseen_test_rows__raises(
     tmp_path: Path,
 ) -> None:
