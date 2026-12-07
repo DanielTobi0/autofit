@@ -1,15 +1,87 @@
 # Autofit
 
-Autofit by Prior Labs is a Claude Code plugin that helps you build strong models
-for tabular prediction problems, such as churn, demand, delivery times,
-conversion or pricing.
+**A data science agent for better predictions with TabPFN, the tabular
+foundation model.**
 
-It builds on [TabPFN](https://priorlabs.ai), a foundation model for tabular
-data, and runs the whole modeling loop for you: setting up the problem and its
-validation, a baseline, experiments to beat it, an ensemble, and a final model
-you can predict with.
+Autofit by Prior Labs is an open-source Claude Code plugin for prediction
+problems on tables, such as churn, demand, delivery times, conversion or
+pricing. Give it a CSV and say what to predict. It runs the modeling loop with
+you: it sets up the problem and how results are checked, runs experiments to
+beat a strong baseline, blends the best of them, and hands you a model you can
+use. See [Getting started](https://docs.priorlabs.ai/autofit/getting-started).
+
+**What is TabPFN?** [TabPFN](https://docs.priorlabs.ai/overview) is Prior Labs'
+foundation model for tabular data. It was pre-trained on billions of synthetic
+datasets, so it gives strong predictions on a new table in one pass, with no
+training on your data and no hyperparameter tuning. Autofit starts from that
+and spends its budget on what can still add signal: features from what you know
+about the data, lookups into other tables, target transformations, and TabPFN
+settings that suit your data.
+
+Every experiment is scored the same way, on validation rows fixed before the
+first one runs, and feature transformations are fitted on the training rows
+only, so the scores are comparable and nothing leaks from the validation rows.
 
 The documentation is at [docs.priorlabs.ai/autofit](https://docs.priorlabs.ai/autofit).
+
+## How a run works
+
+1. **Frame the problem.** Claude asks what you will do with the predictions and
+   picks the metric from that, or writes your own (a cost, a threshold, a
+   competition's metric) as a small metric file. It designs the validation from
+   how your rows relate (independent, grouped by customer, or ordered in time),
+   and checks for columns that leak the answer, ID columns and repeated rows.
+   See [Frame a task](https://docs.priorlabs.ai/autofit/frame-a-task).
+2. **Baseline.** Plain TabPFN on your table as it is, scored on that
+   validation. Every later experiment is measured against it.
+3. **Proven setups.** When the budget is 8 or more and you do not review each
+   experiment, a few TabPFN configurations that sometimes help run right after
+   the baseline. They count toward the budget.
+4. **Experiments.** An agent tests one idea at a time: features from domain
+   knowledge, dates, group statistics, other tables you provide, column
+   handling, TabPFN settings, target transformations for regression. Good ideas
+   build on each other. See [How it works](https://docs.priorlabs.ai/autofit/how-it-works)
+   for what the agent sees and what it can and cannot change.
+5. **Ensemble.** A blend of the experiments that work best together. See
+   [Ensembling](https://docs.priorlabs.ai/autofit/how-it-works/ensembling).
+6. **Result.** The winning setup is retrained on all your data. You get a
+   fitted model, a report to open in your browser (the result, charts, every
+   experiment with its code change; written to the folder you started from),
+   and commands to predict new rows or score a held-out test set. While it
+   runs, a live page in the same folder follows the session. See
+   [Read the report](https://docs.priorlabs.ai/autofit/read-the-report) and
+   [Use the result](https://docs.priorlabs.ai/autofit/use-the-result).
+
+The run happens in the background, and the chat stays free.
+
+## You stay in charge
+
+You know your data; Autofit knows TabPFN. See
+[Steer a run](https://docs.priorlabs.ai/autofit/steer-a-run).
+
+- **Watch.** The sidebar lists every experiment with its score and what it
+  changed.
+- **Steer.** Tell Claude in the chat (or type `/af steer <text>`) what the
+  data does not say ("tenure is in months") or an experiment to try ("try
+  charges per month of tenure"). The agent picks it up after its current step
+  and answers: what it will do with it, or why not. Nothing changes an
+  experiment that is already running.
+- **Review.** Approve each experiment before it runs, set a rule ("approve what
+  only adds columns"), or let them run on their own and switch review on at any
+  time. On the approval card, `1` approves, `2` skips, or you type what to
+  change.
+- **Control.** `/af pause`, `/af budget 30`, `/af stop` and more act on the run
+  directly.
+
+Sessions are saved, so you can close Claude Code and pick one up later. See
+[Continue a session](https://docs.priorlabs.ai/autofit/continue-a-session).
+
+The sidebar docks next to the chat in fullscreen layout (`/tui fullscreen`), in a
+window at least 110 columns wide; from 144 columns it opens by itself when a run
+starts. In the classic layout or a narrower window there is no sidebar: the label
+under the prompt shows the progress, the approval card still appears, and `/af`
+prints the session with every experiment. `/af doctor` tells you which applies to
+yours.
 
 ## Quick start
 
@@ -122,56 +194,6 @@ If you installed the command line tool with `uv tool install` (see
 `--force` to update it. It installs the newest packages rather than the plugin's
 locked ones, so sessions saved before can stop predicting even when the release
 notes do not say so.
-
-## What it does
-
-1. **Sets up the problem with you.** It picks the metric from what you will do
-   with the predictions, or writes your own (a cost, a threshold, a
-   competition's metric) as a small metric file, and designs the validation from
-   how your rows relate: independent, grouped by customer, or ordered in time.
-   It also looks for columns that leak the answer and for repeated records.
-2. **Scores a baseline.** Plain TabPFN on your table, so every later result has
-   a reference.
-3. **Tries proven TabPFN setups.** A set of configurations that often help runs
-   right after the baseline.
-4. **Runs experiments.** An agent studies your data and your description of it
-   and tests one idea at a time: new features from domain knowledge, dates and
-   group statistics, how columns are treated, TabPFN's preprocessing and
-   settings, and target transformations for regression.
-5. **Builds an ensemble** from the experiments that work best together.
-6. **Hands you the result.** A fitted model, a report to open in your browser
-   (the result, charts, every experiment with its code change; written to the
-   folder you started from), and commands to predict new rows or score a
-   held-out test set. While it runs, a live page in the same folder follows the
-   session.
-
-Every experiment is scored on the same validation rows, which are fixed before
-the first one runs, and feature transformations are fitted on the training rows
-only. The run happens in the background and the chat stays free.
-
-## While it runs
-
-- **Watch.** The sidebar lists every experiment with its score and what it
-  changed.
-- **Steer.** Tell Claude in the chat (or type `/af steer <text>`) what the
-  data does not say ("tenure is in months") or an experiment to try ("try
-  charges per month of tenure"). The agent picks it up after its current step
-  and answers: what it will do with it, or why not. Nothing changes an
-  experiment that is already running.
-- **Review.** Approve each experiment before it runs, or let them run on their
-  own and switch review on at any time. On the approval card, `1` approves, `2`
-  skips, or you type what to change.
-- **Control.** `/af pause`, `/af budget 30`, `/af stop` and more act on the run
-  directly.
-
-Sessions are saved, so you can close Claude Code and pick one up later.
-
-The sidebar docks next to the chat in fullscreen layout (`/tui fullscreen`), in a
-window at least 110 columns wide; from 144 columns it opens by itself when a run
-starts. In the classic layout or a narrower window there is no sidebar: the label
-under the prompt shows the progress, the approval card still appears, and `/af`
-prints the session with every experiment. `/af doctor` tells you which applies to
-yours.
 
 ## Example
 
