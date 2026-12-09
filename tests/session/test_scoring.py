@@ -118,6 +118,75 @@ def test__score_csv__label_the_model_never_saw__error(
         scoring.score_csv(fitted, test)
 
 
+def _blank_first_targets(path: Path, target: str, n: int) -> tuple[Path, Path]:
+    """`path` with the first `n` targets blanked, and its labeled rows alone."""
+    df = pd.read_csv(path)
+    df[target] = df[target].astype(object)
+    df.loc[: n - 1, target] = None
+    df.to_csv(path, index=False)
+    labeled = path.with_name(f"labeled_{path.name}")
+    df.iloc[n:].to_csv(labeled, index=False)
+    return path, labeled
+
+
+def test__score_csv__classification_rows_without_a_label__left_out_and_counted(
+    fitted: Path, tmp_path: Path
+) -> None:
+    test, labeled = _blank_first_targets(
+        churn_csv(tmp_path / "test.csv", n=300), "churn", 10
+    )
+
+    out = scoring.score_csv(fitted, test)
+
+    want = scoring.score_csv(fitted, labeled)
+    assert out["rows"] == 290 and out["unlabeled_rows"] == 10
+    assert want["unlabeled_rows"] == 0
+    assert out["autofit"] == pytest.approx(want["autofit"])
+    assert out["tabpfn"] == pytest.approx(want["tabpfn"])
+
+
+def test__score_csv__regression_rows_without_a_target__left_out_and_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key, value in fake_env(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setitem(models.MODEL_REGISTRY, "tabpfn-regressor", FakeTabPFNRegressor)
+    rng = np.random.default_rng(0)
+    a = rng.normal(0, 1, 260)
+    price = 3 * a + rng.normal(0, 0.1, 260)
+    rows = pd.DataFrame({"a": a, "b": rng.normal(0, 1, 260), "price": price})
+    rows.iloc[:200].to_csv(tmp_path / "train.csv", index=False)
+    rows.iloc[200:].to_csv(tmp_path / "test.csv", index=False)
+    h = HostHarness(tmp_path / "session")
+    try:
+        h.request(
+            {
+                "type": "fit",
+                "data": {"csv": str(tmp_path / "train.csv"), "target": "price"},
+                "config": {**CONFIG, "metric": "rmse"},
+            },
+        )
+        result = h.wait_for(lambda e: e["type"] in ("fit.result", "fit.error"))
+    finally:
+        h.close()
+    assert result["type"] == "fit.result", result.get("message")
+    test, labeled = _blank_first_targets(tmp_path / "test.csv", "price", 5)
+
+    out = scoring.score_csv(tmp_path / "session", test)
+
+    want = scoring.score_csv(tmp_path / "session", labeled)
+    assert out["rows"] == 55 and out["unlabeled_rows"] == 5
+    assert out["autofit"] == pytest.approx(want["autofit"])
+    assert out["tabpfn"] == pytest.approx(want["tabpfn"])
+
+
+def test__score_csv__no_row_has_a_label__error(fitted: Path, tmp_path: Path) -> None:
+    test, _ = _blank_first_targets(churn_csv(tmp_path / "test.csv", n=50), "churn", 50)
+
+    with pytest.raises(ValueError, match="no values in its target column 'churn'"):
+        scoring.score_csv(fitted, test)
+
+
 class _ThreeClassModel:
     """Stands in for a fitted three-class Autofit."""
 
