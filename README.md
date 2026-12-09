@@ -88,22 +88,25 @@ this instead of `/af login`:
 /af configure
 ```
 
-Pick "Your own TabPFN endpoint", enter its address and press Enter: Autofit
-checks that it answers with TabPFN-4, and saves it only then. It then never
-calls the TabPFN API. The address is one of:
+A card above the prompt guides you through it: first where TabPFN runs, then
+only what that needs, with a hint where to find each value; it checks that the
+endpoint answers with TabPFN-4 and saves once you confirm. Autofit then never
+calls the TabPFN API. `/af configure azure <scoring URL>` (or `container`,
+`sagemaker`) starts at that step, and Claude can open it for you when you ask
+it to switch. What each platform asks:
 
 | Where TabPFN runs | Address | Sign-in |
 | --- | --- | --- |
 | Your own container | `http://gpu-box:8080` (`/predict` unless you give another path) | none |
 | Azure AI Foundry or Azure ML | the endpoint's scoring URL, such as `https://<name>.<region>.inference.ml.azure.com/predict` | the endpoint's key, in the card's Key field |
-| AWS SageMaker | `sagemaker://<region>/<endpoint-name>` | your AWS credentials (`AWS_PROFILE`, `aws sso login`) |
+| AWS SageMaker | its region and name (`sagemaker://<region>/<endpoint-name>`) | an AWS profile, picked in the card and saved with it |
 
 The key is saved in `~/.autofit/tabpfn_key`, readable by you alone, and is only
 sent to the host it was saved for. Outside Claude Code, `autofit configure` asks
 the same in the terminal, the key without echo; `autofit configure --tabpfn-url
-URL [--tabpfn-key-stdin]` sets it without asking, reading the key from standard
-input; `AUTOFIT_TABPFN_URL` and `AUTOFIT_TABPFN_KEY` set both for one shell, for
-CI. New sessions use the change; a running session keeps the TabPFN it started
+URL [--tabpfn-key-stdin] [--aws-profile NAME]` sets it without asking, reading
+the key from standard input; `AUTOFIT_TABPFN_URL`, `AUTOFIT_TABPFN_KEY` and
+`AUTOFIT_AWS_PROFILE` set them for one shell, for CI. New sessions use the change; a running session keeps the TabPFN it started
 with.
 
 Autofit does not create, scale or delete endpoints. Some limits to know:

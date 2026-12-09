@@ -299,50 +299,88 @@ export const SERVER_SETTING_NOT_VALID = 'TabPFN server setting not valid: type /
 /** How `autofit doctor`'s `tabpfn_server` detail starts when the setting is not a URL. */
 const SETTING_NOT_VALID = 'TabPFN server setting not valid'
 /** `/af configure`'s answer on the terminal: the card does the rest. */
-export const CONFIGURE_OPEN = 'Pick which TabPFN Autofit uses in the card above the prompt (1 Prior Labs API, 2 your own server).'
+export const CONFIGURE_OPEN = 'Set up which TabPFN Autofit uses in the card above the prompt, step by step.'
+/** The tool Claude opens `/af configure`'s card with. */
+export const SETUP_TOOL = 'open_tabpfn_setup'
+const SETUP_TOOL_DESCRIPTION =
+  "Open Autofit's guided TabPFN setup card above the user's prompt, at the step for where TabPFN runs " +
+  '(the Prior Labs API, their own container, Azure AI Foundry / Azure ML, or AWS SageMaker), with the ' +
+  'address they gave filled in. The user answers the rest in the card, an Azure key included, and saves it ' +
+  'there. Use it when the user asks to switch where Autofit runs TabPFN, in place of asking them for a key.'
+/** What Claude reads once the card is open. */
+export const SETUP_TOOL_OPENED =
+  'The setup card is open above the prompt. Tell the user to finish there (a key goes only into the card, never the chat); ' +
+  'it checks the endpoint and saves on their confirmation. Nothing is saved yet.'
 /** `/af configure`'s answer where no card is drawn (the desktop app, an IDE). */
 export const CONFIGURE_ELSEWHERE =
-  'The configure card needs Claude Code in a terminal. Elsewhere, run `autofit configure` in a shell, or tell Claude the URL of your TabPFN server (or that you use the Prior Labs API).'
+  'The configure card needs Claude Code in a terminal. Elsewhere, run `autofit configure` in a shell: it asks the same, step by step.'
+
+/** Where TabPFN runs, as `/af configure` asks it first. */
+export type Platform = 'api' | 'container' | 'azure' | 'sagemaker'
+export const PLATFORMS: readonly Platform[] = ['api', 'container', 'azure', 'sagemaker']
 
 /**
  * `autofit configure --show --json`: which TabPFN Autofit uses and where that was
  * set (`variable`: AUTOFIT_TABPFN_URL, which comes first; `file`: `config_file`,
  * which `autofit configure` and `/af configure` write; `default`: neither, the
- * Prior Labs API). `kind`: `http` (a container, Azure) or `sagemaker` for an
- * endpoint. `key_set`: an endpoint key is saved or set. `signed_in`: a Prior Labs
- * API sign-in or token is there. `error`: the setting holds an address that is
- * not one (then `server`, no `url`).
+ * Prior Labs API). `platform`: where it runs. `key_set`: an endpoint key is saved
+ * or set. `aws_profile`: the AWS profile saved for SageMaker. `signed_in`: a
+ * Prior Labs API sign-in or token is there. `error`: the setting holds an
+ * address that is not one (then `server`, no `url`).
  */
 export type Configured = {
   tabpfn: 'api' | 'server'
   url: string | null
-  kind: 'api' | 'http' | 'sagemaker' | null
+  platform: Platform | null
   key_set: boolean
+  aws_profile: string | null
   source: 'variable' | 'file' | 'default'
   config_file: string
   signed_in: boolean
   error: string | null
   text: string
 }
+/** A check of `/af configure`: of the address `url`, what it said. */
+type ServerCheck = { url: string; ok: boolean; detail: string }
+/** `autofit configure --aws --json`: the AWS profiles and regions, and who the profile is. */
+export type AwsInfo = {
+  profiles: string[]
+  profile: string
+  region: string | null
+  regions: string[]
+  identity: { account: string | null; arn: string | null } | null
+  error: string | null
+}
+/** A step of `/af configure`'s card. */
+type Step = 'where' | 'address' | 'key' | 'region' | 'name' | 'aws' | 'confirm'
+/** The steps of each platform, in order. */
+const STEPS: Record<Platform, readonly Step[]> = {
+  api: ['where', 'confirm'],
+  container: ['where', 'address', 'confirm'],
+  azure: ['where', 'address', 'key', 'confirm'],
+  sagemaker: ['where', 'region', 'name', 'aws', 'confirm'],
+}
+/** What a container's address starts as. */
+const LOCAL_CONTAINER = 'http://localhost:8080'
 /**
- * A check of `/af configure`: of the field's text `typed` with the key `key`
- * (null: the saved one), what it said.
- */
-type ServerCheck = { typed: string; key: string | null; url: string | null; ok: boolean; detail: string }
-/**
- * `/af configure`'s card: what `--show` said, the choice, the URL field's text, the
- * key field's text and the key entered (held here only, never drawn; null keeps
- * the saved one), the last check, a check or save on its way, and why a save
- * failed.
+ * `/af configure`'s card, one step at a time: what `--show` said, the platform,
+ * the step, the answers so far (the key entered is held here only, never drawn;
+ * null keeps the saved one), what AWS offers, the last check, what is on its way,
+ * and why the step cannot go on.
  */
 type Configuring = {
   shown: Configured
-  choice: Configured['tabpfn']
-  field: string
+  platform: Platform
+  step: Step
+  address: string
   keyField: string
   key: string | null
+  region: string
+  name: string
+  profile: string | null
+  aws: AwsInfo | null
   check: ServerCheck | null
-  busy: 'checking' | 'saving' | null
+  busy: 'checking' | 'saving' | 'loading' | null
   error: string | null
 }
 
@@ -351,19 +389,44 @@ export function isSageMaker(text: string): boolean {
   return text.trim().toLowerCase().startsWith('sagemaker://')
 }
 
-/** A check's answer (`autofit configure --tabpfn-url … --check-only --json`) for the text `typed`. */
-export function serverCheckOf(typed: string, run: Run, key: string | null = null): ServerCheck {
+/** A check's answer (`autofit configure --tabpfn-url … --check-only --json`). */
+export function serverCheckOf(typed: string, run: Run): ServerCheck {
   try {
     const out = JSON.parse(run.stdout) as { url?: unknown; check?: { ok?: unknown; detail?: unknown } }
     if (run.exitCode === 0 && out.check?.ok === true) {
       const url = typeof out.url === 'string' ? out.url : typed.trim()
       const detail = typeof out.check.detail === 'string' ? out.check.detail : 'TabPFN-4 available'
-      return { typed, key, url, ok: true, detail: `${url} answers: ${detail}` }
+      return { url, ok: true, detail }
     }
   } catch {
     // Not JSON: the reason is in what it printed.
   }
-  return { typed, key, url: null, ok: false, detail: errorOf(run) }
+  return { url: typed.trim(), ok: false, detail: errorOf(run) }
+}
+
+/** What `autofit configure --aws --json` printed, or null when nothing readable. */
+export function awsInfoOf(run: Run): AwsInfo | null {
+  try {
+    const out = JSON.parse(run.stdout) as Partial<AwsInfo>
+    if (run.exitCode !== 0 || !Array.isArray(out.regions)) {
+      return null
+    }
+    const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+    const who = out.identity
+    return {
+      profiles: strings(out.profiles),
+      profile: typeof out.profile === 'string' ? out.profile : 'default',
+      region: typeof out.region === 'string' ? out.region : null,
+      regions: strings(out.regions),
+      identity:
+        who && typeof who === 'object'
+          ? { account: typeof who.account === 'string' ? who.account : null, arn: typeof who.arn === 'string' ? who.arn : null }
+          : null,
+      error: typeof out.error === 'string' ? out.error : null,
+    }
+  } catch {
+    return null
+  }
 }
 
 /** What `autofit configure --show --json` printed, or null when it said nothing readable. */
@@ -376,8 +439,9 @@ export function configuredOf(run: Run): Configured | null {
     return {
       tabpfn: out.tabpfn,
       url: typeof out.url === 'string' ? out.url : null,
-      kind: out.kind === 'api' || out.kind === 'http' || out.kind === 'sagemaker' ? out.kind : null,
+      platform: PLATFORMS.includes(out.platform as Platform) ? (out.platform as Platform) : null,
       key_set: out.key_set === true,
+      aws_profile: typeof out.aws_profile === 'string' ? out.aws_profile : null,
       source: out.source === 'variable' || out.source === 'file' ? out.source : 'default',
       config_file: typeof out.config_file === 'string' ? out.config_file : '',
       signed_in: out.signed_in === true,
@@ -387,6 +451,24 @@ export function configuredOf(run: Run): Configured | null {
   } catch {
     return null
   }
+}
+
+/**
+ * `/af configure`'s words after it: a platform to start at, and an address for
+ * it (`/af configure azure https://…`). Null when they are neither.
+ */
+export function configureStart(rest: string): { platform: Platform | null; address: string } | null {
+  const words = rest.split(/\s+/).filter(Boolean)
+  if (!words.length) {
+    return { platform: null, address: '' }
+  }
+  const named = PLATFORMS.find(p => p === words[0]?.toLowerCase()) ?? null
+  const address = (named ? words.slice(1) : words).join(' ')
+  if (address.includes(' ') || (!named && !address)) {
+    return null
+  }
+  const platform = named ?? (isSageMaker(address) ? 'sagemaker' : /\.inference\.(ml|ai)\.azure\.com/i.test(address) ? 'azure' : 'container')
+  return { platform, address }
 }
 /** The line when the install is there but Claude Code did not take the server back. */
 export const RECONNECT_NOTICE = 'installed: type /mcp, pick plugin:autofit:autofit and Reconnect'
@@ -507,18 +589,19 @@ type Actions = {
   setup: () => void
 }
 
-/** What a press or the URL field on `/af configure`'s card does. */
+/** What a press, pick or field on `/af configure`'s card does. */
 type ConfigureActions = {
-  /** Pick the Prior Labs API or the user's own server. */
-  choose: (choice: Configured['tabpfn']) => void
-  /** The URL field changed: a check of other text no longer counts. */
-  edit: (text: string) => void
-  /** Enter in the URL field: check the server, without saving. */
-  check: (text: string) => void
-  /** The key field changed. */
-  editKey: (text: string) => void
-  /** Enter in the key field: hold the key (the field empties), and check with it. */
-  setKey: (text: string) => void
+  /** Step 1: where TabPFN runs; on to its next step. */
+  pick: (platform: Platform) => void
+  /** A field changed: `address`, `keyField` or `name`. */
+  edit: (field: 'address' | 'keyField' | 'name', text: string) => void
+  /** Enter in the step's field: on to the next step, or the check. */
+  submit: (field: 'address' | 'keyField' | 'name', text: string) => void
+  /** A pick in the region or AWS profile list. */
+  choose: (list: 'region' | 'profile', value: string) => void
+  /** The AWS step's Check: the endpoint, signed with the profile picked. */
+  check: () => void
+  back: () => void
   save: () => void
   cancel: () => void
 }
@@ -651,7 +734,7 @@ const VERBS: Record<string, { takes: Takes; usage: string }> = {
   diff: { takes: 'experiment', usage: '/af diff <experiment number or name>' },
   doctor: { takes: 'nothing', usage: '/af doctor' },
   login: { takes: 'nothing', usage: '/af login' },
-  configure: { takes: 'nothing', usage: '/af configure' },
+  configure: { takes: 'maybe text', usage: '/af configure [api|container|azure|sagemaker] [address]' },
   status: { takes: 'nothing', usage: '/af status' },
   results: { takes: 'nothing', usage: '/af results' },
   recap: { takes: 'nothing', usage: '/af recap' },
@@ -1587,68 +1670,180 @@ export function register(on: On, _options: PluginOptions = {}) {
   }
 
   /**
-   * `/af configure`: the card above the prompt, opened on what `autofit configure
-   * --show` says Autofit uses now. Only on the terminal, which draws the card.
+   * `/af configure [platform] [address]`: the card above the prompt, a step at a
+   * time, opened on what `autofit configure --show` says Autofit uses now, or at
+   * the platform and address given. Only on the terminal, which draws the card.
    * What to tell the user now.
    */
-  async function configure(h: Host): Promise<string> {
+  async function configure(h: Host, rest = ''): Promise<string> {
     if (drawsIn !== 'terminal') {
       return CONFIGURE_ELSEWHERE
+    }
+    const start = configureStart(rest)
+    if (!start) {
+      return `Usage: ${VERBS.configure?.usage ?? '/af configure'}`
     }
     const run = await h.autofit(['configure', '--show', '--json']).catch(failedRun)
     const shown = configuredOf(run)
     if (!shown) {
       return `Could not read which TabPFN Autofit uses: ${errorOf(run)}`
     }
-    configuring = {
+    const platform = start.platform ?? shown.platform ?? 'api'
+    const own = platform === shown.platform && shown.url ? shown.url : ''
+    const address = start.address || own
+    const [region, name] = isSageMaker(address) ? address.trim().slice('sagemaker://'.length).split('/') : ['', '']
+    const c: Configuring = {
       shown,
-      choice: shown.tabpfn,
-      field: shown.url ?? '',
+      platform,
+      step: 'where',
+      address: isSageMaker(address) ? '' : address || (platform === 'container' ? LOCAL_CONTAINER : ''),
       keyField: '',
       key: null,
+      region: region ?? '',
+      name: name ?? '',
+      profile: shown.aws_profile,
+      aws: null,
       check: null,
       busy: null,
       error: null,
+    }
+    configuring = c
+    if (start.platform) {
+      // Named: straight to what it needs next.
+      enter(c, STEPS[platform][1] ?? 'confirm')
+      if (platform === 'azure' && start.address) {
+        c.step = 'key'
+      } else if (platform === 'sagemaker' && c.name) {
+        c.step = 'aws'
+      } else if (platform === 'container' && start.address) {
+        void checkEndpoint()
+      }
     }
     h.redraw()
     return CONFIGURE_OPEN
   }
 
+  /** On to `step`; the SageMaker steps first ask AWS what it offers. */
+  function enter(c: Configuring, step: Step): void {
+    c.step = step
+    c.error = null
+    if ((step === 'region' || step === 'aws') && !c.aws) {
+      void loadAws(c, c.profile)
+    }
+  }
+
+  /** `autofit configure --aws`: the profiles, regions and who `profile` signs in as. */
+  async function loadAws(c: Configuring, profile: string | null): Promise<void> {
+    const h = host
+    if (!h) {
+      return
+    }
+    c.busy = 'loading'
+    h.redraw()
+    const run = await h.autofit(['configure', '--aws', ...(profile ? ['--aws-profile', profile] : []), '--json']).catch(failedRun)
+    if (configuring !== c) {
+      return
+    }
+    c.busy = null
+    c.aws = awsInfoOf(run)
+    if (!c.aws) {
+      c.error = `AWS could not be asked: ${errorOf(run)}`
+    } else {
+      c.region = c.region || c.aws.region || 'us-east-1'
+      c.profile = c.aws.profiles.includes(c.aws.profile) ? c.aws.profile : null
+    }
+    h.redraw()
+  }
+
+  /** The address the card checks and saves, as the platform's answers make it. */
+  function targetOf(c: Configuring): string {
+    return c.platform === 'sagemaker' ? `sagemaker://${c.region}/${c.name.trim()}` : c.address.trim()
+  }
+
+  /** The flags and standard input that carry the key or the AWS profile. */
+  function credentialsOf(c: Configuring): { args: string[]; stdin: string | undefined } {
+    if (c.platform === 'azure' && c.key !== null) {
+      return { args: ['--tabpfn-key-stdin'], stdin: c.key }
+    }
+    if (c.platform === 'sagemaker' && c.profile) {
+      return { args: ['--aws-profile', c.profile], stdin: undefined }
+    }
+    return { args: [], stdin: undefined }
+  }
+
   const configureActions: ConfigureActions = {
-    choose: choice => {
-      if (configuring && !configuring.busy && configuring.choice !== choice) {
-        configuring.choice = choice
-        configuring.error = null
-        host?.redraw()
-      }
-    },
-    edit: text => {
-      if (configuring && configuring.field !== text) {
-        configuring.field = text
-        host?.redraw()
-      }
-    },
-    check: text => void checkServer(text),
-    editKey: text => {
-      if (configuring && configuring.keyField !== text) {
-        configuring.keyField = text
-        host?.redraw()
-      }
-    },
-    setKey: text => {
+    pick: platform => {
       const c = configuring
       if (!c || c.busy) {
         return
       }
-      // Empty: back to the saved key. The field empties either way: the key is
-      // never drawn again.
-      c.key = text.trim() || null
-      c.keyField = ''
-      if (c.field.trim()) {
-        void checkServer(c.field)
-      } else {
+      if (platform !== c.platform) {
+        c.platform = platform
+        c.check = null
+        const own = c.shown.platform === platform && c.shown.url && !isSageMaker(c.shown.url) ? c.shown.url : ''
+        c.address = own || (platform === 'container' ? LOCAL_CONTAINER : '')
+      }
+      enter(c, STEPS[platform][1] ?? 'confirm')
+      host?.redraw()
+    },
+    edit: (field, text) => {
+      const c = configuring
+      if (c && c[field] !== text) {
+        c[field] = text
         host?.redraw()
       }
+    },
+    submit: (field, text) => {
+      const c = configuring
+      if (!c || c.busy) {
+        return
+      }
+      if (field === 'keyField') {
+        // Empty keeps the saved key. The field empties either way: the key is
+        // never drawn again.
+        c.key = text.trim() || null
+        c.keyField = ''
+        void checkEndpoint()
+        return
+      }
+      c[field] = text
+      if (!text.trim()) {
+        c.error = field === 'name' ? 'type the endpoint name' : 'type the endpoint address'
+      } else if (field === 'address' && c.platform === 'azure') {
+        enter(c, 'key')
+      } else if (field === 'name') {
+        enter(c, 'aws')
+      } else {
+        void checkEndpoint()
+        return
+      }
+      host?.redraw()
+    },
+    choose: (list, value) => {
+      const c = configuring
+      if (!c || c.busy) {
+        return
+      }
+      if (list === 'region') {
+        c.region = value
+        enter(c, 'name')
+        host?.redraw()
+        return
+      }
+      c.profile = value
+      // Who it signs in as, before the check.
+      void loadAws(c, value)
+    },
+    check: () => void checkEndpoint(),
+    back: () => {
+      const c = configuring
+      if (!c || c.busy) {
+        return
+      }
+      const steps = STEPS[c.platform]
+      c.step = steps[Math.max(steps.indexOf(c.step) - 1, 0)] ?? 'where'
+      c.error = null
+      host?.redraw()
     },
     save: () => void saveConfiguration(),
     cancel: () => {
@@ -1661,49 +1856,46 @@ export function register(on: On, _options: PluginOptions = {}) {
   }
 
   /**
-   * Enter in the URL field: `autofit configure --tabpfn-url <text> --check-only`,
-   * with the key entered on its standard input; nothing saved.
+   * The step's last answer given: `autofit configure --tabpfn-url … --check-only`,
+   * with the key on standard input or the AWS profile; nothing saved. On to the
+   * confirm step when it passes; else back to the step whose answer it faults.
    */
-  async function checkServer(text: string): Promise<void> {
+  async function checkEndpoint(): Promise<void> {
     const h = host
     const c = configuring
     if (!h || !c || c.busy) {
       return
     }
-    c.field = text
-    c.error = null
-    if (!text.trim()) {
-      c.check = {
-        typed: text,
-        key: c.key,
-        url: null,
-        ok: false,
-        detail: 'type the address of your TabPFN endpoint, such as http://gpu-box:8080 or sagemaker://us-east-1/my-endpoint',
-      }
-      h.redraw()
-      return
-    }
+    const target = targetOf(c)
+    const credentials = credentialsOf(c)
     c.busy = 'checking'
+    c.error = null
     c.check = null
     h.redraw()
-    const key = isSageMaker(text) ? null : c.key
     // A test prediction may take a while on a GPU that is just waking up.
     const run = await h
-      .autofit(['configure', '--tabpfn-url', text.trim(), '--check-only', ...keyArgs(key), '--json'], 150_000, key ?? undefined)
+      .autofit(['configure', '--tabpfn-url', target, '--check-only', ...credentials.args, '--json'], 150_000, credentials.stdin)
       .catch(failedRun)
     if (configuring !== c) {
       return // closed meanwhile
     }
     c.busy = null
-    c.check = serverCheckOf(text, run, key)
+    const check = serverCheckOf(target, run)
+    if (check.ok) {
+      c.check = check
+      c.step = 'confirm'
+    } else {
+      c.error = check.detail
+      c.step = faultedStep(c, check.detail)
+    }
     h.redraw()
   }
 
   /**
-   * Save on the card: the server whose check passed for the URL shown
-   * (`--tabpfn-url`), or the Prior Labs API (`--tabpfn-api`), which starts the
-   * sign-in when there is none. The card closes; a line under the prompt says
-   * what Autofit uses now, then the doctor runs again.
+   * Save on the card's last step: the endpoint whose check passed, or the Prior
+   * Labs API (`--tabpfn-api`), which starts the sign-in when there is none. The
+   * card closes; a line under the prompt says what Autofit uses now, then the
+   * doctor runs again.
    */
   async function saveConfiguration(): Promise<void> {
     const h = host
@@ -1711,15 +1903,15 @@ export function register(on: On, _options: PluginOptions = {}) {
     if (!h || !c || !canSave(c)) {
       return
     }
-    const server = c.choice === 'server'
+    const server = c.platform !== 'api'
     c.busy = 'saving'
     c.error = null
     h.redraw()
-    const key = server && !isSageMaker(c.field) ? c.key : null
+    const credentials = server ? credentialsOf(c) : { args: [], stdin: undefined }
     const args = server
-      ? ['configure', '--tabpfn-url', c.field.trim(), ...keyArgs(key), '--json']
+      ? ['configure', '--tabpfn-url', targetOf(c), ...credentials.args, '--no-check', '--json']
       : ['configure', '--tabpfn-api', '--json']
-    const run = await h.autofit(args, 150_000, key ?? undefined).catch(failedRun)
+    const run = await h.autofit(args, 60_000, credentials.stdin).catch(failedRun)
     if (configuring !== c) {
       return
     }
@@ -1747,8 +1939,7 @@ export function register(on: On, _options: PluginOptions = {}) {
     }
     signIn.waiting = false
     // Said for a moment, then the doctor's run has the line.
-    const url = typeof out.url === 'string' ? out.url : c.field.trim()
-    pin(server ? `TabPFN: your ${isSageMaker(url) ? 'SageMaker endpoint' : 'server'} at ${url}` : 'TabPFN: the Prior Labs API')
+    pin(server ? `TabPFN: ${endpointName(c)}` : 'TabPFN: the Prior Labs API')
     Object.assign(selfCheck, { done: false, tries: 0, nextMs: nowMs + SIGNED_IN_SHOWN_MS })
   }
 
@@ -2273,6 +2464,28 @@ export function register(on: On, _options: PluginOptions = {}) {
         $.ui.log(`Autofit: /${name} not registered: ${String(error)}`, { to: 'debug' })
       }
     }
+    if (drawsIn === 'terminal') {
+      // Claude opens the configure card at the step the user asked for; they
+      // answer in it, so a key never passes through the conversation.
+      await $.tool
+        .register({
+          name: SETUP_TOOL,
+          description: SETUP_TOOL_DESCRIPTION,
+          inputSchema: {
+            type: 'object',
+            properties: {
+              platform: { type: 'string', enum: [...PLATFORMS], description: 'Where TabPFN runs; leave out to ask from step 1.' },
+              address: {
+                type: 'string',
+                description: 'The address the user gave: a container URL, an Azure scoring URL, or sagemaker://<region>/<endpoint-name>. Never a key.',
+              },
+            },
+            additionalProperties: false,
+          },
+          isReadOnly: true,
+        })
+        .catch(error => $.ui.log(`Autofit: ${SETUP_TOOL} not registered: ${String(error)}`, { to: 'debug' }))
+    }
     timer?.cancel()
     timer = bound.every(TICK_MS, tick)
     lastReadMs = nowMs
@@ -2348,6 +2561,13 @@ export function register(on: On, _options: PluginOptions = {}) {
   // Claude's own Autofit calls make this conversation one that drives a session; a
   // numbered question while the card waits would share its 1 and 2 keys.
   on('tool.call', async ($, e, next) => {
+    if (e.tool.endsWith(`__${SETUP_TOOL}`)) {
+      const input = e as { platform?: unknown; address?: unknown }
+      const platform = typeof input.platform === 'string' ? input.platform : ''
+      const address = typeof input.address === 'string' ? input.address : ''
+      const text = host ? await configure(host, `${platform} ${address}`.trim()) : 'Autofit is not set up in this session yet.'
+      return { result: text === CONFIGURE_OPEN ? SETUP_TOOL_OPENED : text }
+    }
     if (e.tool === 'AskUserQuestion' && cardWaits()) {
       return {
         deny:
@@ -2534,7 +2754,7 @@ export function register(on: On, _options: PluginOptions = {}) {
       return { text: await login(host) }
     }
     if (verb === 'configure') {
-      return { text: await configure(host) }
+      return { text: await configure(host, rest) }
     }
     if (verb === 'copy') {
       // The sidebar's copy buttons, for terminals where clicks do not arrive.
@@ -3284,50 +3504,181 @@ function card(ui: Ui, s: Status, view: CardView): RenderElement {
 
 /** Whether Save does anything: the API always, a server once its check passed for the URL shown. */
 function canSave(c: Configuring): boolean {
-  if (c.busy) {
+  if (c.busy || c.step !== 'confirm') {
     return false
   }
-  return c.choice === 'api' || (c.check?.ok === true && checkCounts(c, c.check))
+  return c.platform === 'api' || (c.check?.ok === true && c.check.url !== '')
 }
 
-/** Whether a check was of the address and key the card holds now. */
-function checkCounts(c: Configuring, check: ServerCheck): boolean {
-  return check.typed === c.field && check.key === (isSageMaker(c.field) ? null : c.key)
+/** The step a failed check sends the user back to: the answer it faults. */
+function faultedStep(c: Configuring, detail: string): Step {
+  if (c.platform === 'azure') {
+    return /\bkey\b/i.test(detail) ? 'key' : 'address'
+  }
+  if (c.platform === 'sagemaker') {
+    return /there is no SageMaker endpoint|is (Creating|Updating|Failed|OutOfService|Deleting)/.test(detail) ? 'name' : 'aws'
+  }
+  return 'address'
 }
 
-/** The flag that sends a key on standard input: none to keep the saved one. */
-function keyArgs(key: string | null): string[] {
-  return key === null ? [] : ['--tabpfn-key-stdin']
+/** The endpoint the card set up, as the line under the prompt names it. */
+function endpointName(c: Configuring): string {
+  if (c.platform === 'sagemaker') {
+    return `your SageMaker endpoint ${c.name.trim()} in ${c.region}`
+  }
+  const url = c.check?.url ?? c.address.trim()
+  return c.platform === 'azure' ? `your Azure endpoint at ${url}` : `your server at ${url}`
+}
+
+/** Each platform as step 1 lists it. */
+const PLATFORM_LABELS: Record<Platform, [string, string]> = {
+  api: ['Prior Labs TabPFN API', 'sign in, no setup'],
+  container: ['My own container', 'a server you run, such as localhost:8080'],
+  azure: ['Azure AI Foundry / Azure ML', 'an online endpoint, with a key'],
+  sagemaker: ['AWS SageMaker', 'an endpoint, with your AWS sign-in'],
 }
 
 /**
- * `/af configure`'s card above the prompt: which TabPFN Autofit uses. `1` the
- * Prior Labs API, `2` the user's own server, whose URL field checks it on Enter;
- * `3` saves (a server only once its check passed), `4` closes. Digits, as on the
- * approval card: a bare one in the empty prompt presses them too.
+ * `/af configure`'s card above the prompt: which TabPFN Autofit uses, a step at
+ * a time. Step 1 asks where TabPFN runs (`1` to `4`); then only what that needs,
+ * each step with a hint where to find it; the last shows the check and saves on
+ * `1`. `8` goes back and `9` cancels, as digits do on the approval card: a bare
+ * one in the empty prompt presses them too.
  */
 function configureCard(ui: Ui, c: Configuring, width: number, act: ConfigureActions): RenderElement {
-  const { Box, Text, Button, Input } = ui
+  const { Box, Text, Button, Input, Select } = ui
   const inert = { dimColor: true, onPress: () => undefined }
-  const server = c.choice === 'server'
-  const option = (choice: Configured['tabpfn'], hotkey: string, label: string, aside: string) =>
-    Box({
-      flexDirection: 'row',
-      children: [
-        Text({ color: PLUM, children: c.choice === choice ? '▸ ' : '  ' }),
-        Button({ key: `tabpfn-${choice}`, label, hotkey, plain: true, ...(c.busy ? inert : { onPress: () => act.choose(choice) }) }),
-        Text({ dimColor: true, wrap: 'truncate-end', children: `   ${aside}` }),
-      ],
-    })
-  const check = c.check && checkCounts(c, c.check) ? c.check : null
-  const keyed = server && !isSageMaker(c.field)
-  const keyHint =
-    c.key !== null
-      ? 'key entered (not shown); Enter on an empty field goes back to the saved one'
-      : c.shown.key_set
-        ? 'the saved key is used; type a new one and Enter to replace it'
-        : 'if the endpoint takes one (Azure), then Enter'
-  const signIn = c.shown.signed_in ? 'signed in' : 'you sign in after saving'
+  const steps = STEPS[c.platform]
+  const at = c.step === 'where' ? 1 : steps.indexOf(c.step) + 1
+  const of = c.step === 'where' ? '' : ` of ${steps.length}`
+  const hint = (text: string) => Text({ dimColor: true, wrap: 'wrap', children: text })
+  const busy =
+    c.busy === 'checking'
+      ? Text({ dimColor: true, wrap: 'wrap', children: `checking ${targetLabel(c)}: a test prediction may take a minute…` })
+      : c.busy === 'loading'
+        ? Text({ dimColor: true, children: 'asking AWS…' })
+        : null
+  let body: (RenderElement | null)[]
+  switch (c.step) {
+    case 'where':
+      body = [
+        Text({ children: 'Where does TabPFN run?' }),
+        ...PLATFORMS.map((p, i) =>
+          Box({
+            flexDirection: 'row',
+            children: [
+              Text({ color: PLUM, children: c.platform === p ? '▸ ' : '  ' }),
+              Button({ key: `tabpfn-${p}`, label: PLATFORM_LABELS[p][0], hotkey: String(i + 1), plain: true, ...(c.busy ? inert : { onPress: () => act.pick(p) }) }),
+              Text({ dimColor: true, wrap: 'truncate-end', children: `   ${PLATFORM_LABELS[p][1]}${c.shown.platform === p ? ' (now)' : ''}` }),
+            ],
+          }),
+        ),
+      ]
+      break
+    case 'address':
+      body = [
+        Text({ children: c.platform === 'azure' ? 'The endpoint\'s scoring URL' : 'The container\'s address' }),
+        hint(
+          c.platform === 'azure'
+            ? 'Find it in Azure AI Foundry → your endpoint → Consume → REST endpoint.'
+            : '/predict unless you give another path. Enter checks it.',
+        ),
+        Input({
+          key: 'tabpfn-url',
+          label: 'Address',
+          placeholder: c.platform === 'azure' ? 'https://<name>.<region>.inference.ml.azure.com/predict' : LOCAL_CONTAINER,
+          value: c.address,
+          submitLabel: c.platform === 'azure' ? 'next' : 'check',
+          autoFocus: true,
+          onInput: value => act.edit('address', value),
+          onSubmit: value => act.submit('address', value),
+        }),
+      ]
+      break
+    case 'key':
+      body = [
+        Text({ children: 'The endpoint\'s key' }),
+        hint(
+          'Same page, Primary key. Paste it and press Enter: the field empties and the key is never shown again' +
+            (c.shown.key_set ? '; Enter on an empty field keeps the saved key.' : '.'),
+        ),
+        Input({
+          key: 'tabpfn-key',
+          label: 'Key',
+          placeholder: c.shown.key_set ? 'Enter keeps the saved key' : 'paste the key, then Enter',
+          value: c.keyField,
+          submitLabel: 'check',
+          autoFocus: true,
+          onInput: value => act.edit('keyField', value),
+          onSubmit: value => act.submit('keyField', value),
+        }),
+      ]
+      break
+    case 'region':
+      body = [
+        Text({ children: 'Which region is the endpoint in?' }),
+        c.aws && c.aws.regions.length
+          ? Select({
+              key: 'aws-region',
+              label: 'Region',
+              options: c.aws.regions.map(r => ({ value: r })),
+              value: c.region || undefined,
+              autoFocus: true,
+              onSelect: value => act.choose('region', value),
+            })
+          : null,
+      ]
+      break
+    case 'name':
+      body = [
+        Text({ children: `The endpoint's name, in ${c.region}` }),
+        hint('As SageMaker lists it under Inference → Endpoints.'),
+        Input({
+          key: 'aws-endpoint',
+          label: 'Name',
+          placeholder: 'such as tabpfn-4',
+          value: c.name,
+          submitLabel: 'next',
+          autoFocus: true,
+          onInput: value => act.edit('name', value),
+          onSubmit: value => act.submit('name', value),
+        }),
+      ]
+      break
+    case 'aws': {
+      const who = c.aws?.identity?.arn
+      body = [
+        Text({ children: 'Which AWS sign-in signs the requests?' }),
+        c.aws && c.aws.profiles.length
+          ? Select({
+              key: 'aws-profile',
+              label: 'Profile',
+              options: c.aws.profiles.map(p => ({ value: p })),
+              value: c.profile ?? undefined,
+              autoFocus: true,
+              onSelect: value => act.choose('profile', value),
+            })
+          : hint('No AWS profiles: Autofit uses AWS_PROFILE or the default credentials.'),
+        who
+          ? Text({ color: 'success', wrap: 'wrap', children: `✓ signed in as ${who}` })
+          : c.aws?.error && !c.busy
+            ? Text({ color: 'error', wrap: 'wrap', children: `✗ ${c.aws.error}` })
+            : null,
+      ]
+      break
+    }
+    case 'confirm':
+      body = [
+        c.platform === 'api'
+          ? Text({ children: `Autofit will use the Prior Labs TabPFN API${c.shown.signed_in ? ' (signed in)' : '; you sign in after saving'}.` })
+          : Text({ color: 'success', wrap: 'wrap', children: `✓ ${c.check?.detail ?? ''}` }),
+        c.platform === 'api' ? null : Text({ wrap: 'wrap', children: `Autofit will use ${endpointName(c)}${confirmAside(c)}.` }),
+        hint('New sessions use it; running ones keep theirs.'),
+      ]
+      break
+  }
+  const save = c.step === 'confirm'
+  const awsStep = c.step === 'aws'
   return Box({
     flexDirection: 'column',
     borderStyle: 'round',
@@ -3340,45 +3691,15 @@ function configureCard(ui: Ui, c: Configuring, width: number, act: ConfigureActi
           Text({ color: PLUM, bold: true, children: '◆ Autofit ' }),
           Text({ bold: true, children: 'configure' }),
           Box({ flexGrow: 1 }),
-          Text({ dimColor: true, wrap: 'truncate-start', children: clip(c.shown.config_file, Math.max(width - 30, 10), false) }),
+          Text({ dimColor: true, wrap: 'truncate-start', children: clip(c.shown.config_file, Math.max(width - 40, 10), false) }),
+          Text({ dimColor: true, children: `  ${at}${of}` }),
         ],
       }),
-      Text({ children: 'Which TabPFN should Autofit use?' }),
-      option('api', '1', 'Prior Labs TabPFN API', signIn),
-      option('server', '2', 'Your own TabPFN endpoint', 'container, Azure or SageMaker; no sign-in'),
-      server
-        ? Input({
-            key: 'tabpfn-url',
-            label: 'Endpoint',
-            placeholder: 'http://gpu-box:8080, an Azure URL or sagemaker://<region>/<name>; Enter checks',
-            value: c.field,
-            submitLabel: 'check',
-            onInput: value => act.edit(value),
-            onSubmit: value => act.check(value),
-          })
-        : null,
-      keyed
-        ? Input({
-            key: 'tabpfn-key',
-            label: 'Key',
-            placeholder: keyHint,
-            value: c.keyField,
-            submitLabel: 'use',
-            onInput: value => act.editKey(value),
-            onSubmit: value => act.setKey(value),
-          })
-        : null,
-      keyed && c.key !== null ? Text({ dimColor: true, children: keyHint }) : null,
-      server && isSageMaker(c.field)
-        ? Text({ dimColor: true, wrap: 'wrap', children: 'SageMaker signs with your AWS credentials (AWS_PROFILE): no key.' })
-        : null,
-      server && c.busy === 'checking' ? Text({ dimColor: true, children: `checking ${c.field.trim()}…` }) : null,
-      server && check
-        ? Text({ color: check.ok ? 'success' : 'error', wrap: 'wrap', children: `${check.ok ? '✓' : '✗'} ${check.detail}` })
-        : null,
+      ...body,
+      busy,
       c.error ? Text({ color: 'error', wrap: 'wrap', children: `✗ ${c.error}` }) : null,
-      c.shown.error ? Text({ color: 'warning', wrap: 'wrap', children: `The TabPFN setting is not valid: ${c.shown.error}` }) : null,
-      c.shown.source === 'variable'
+      c.step === 'where' && c.shown.error ? Text({ color: 'warning', wrap: 'wrap', children: `The TabPFN setting is not valid: ${c.shown.error}` }) : null,
+      c.step === 'where' && c.shown.source === 'variable'
         ? Text({
             color: 'warning',
             wrap: 'wrap',
@@ -3389,22 +3710,49 @@ function configureCard(ui: Ui, c: Configuring, width: number, act: ConfigureActi
         flexDirection: 'row',
         gap: 3,
         marginTop: 1,
-        children: [
-          Button({ key: 'configure-save', label: c.busy === 'saving' ? 'Saving…' : 'Save', hotkey: '3', plain: true, ...(canSave(c) ? { onPress: () => act.save() } : inert) }),
-          Button({ key: 'configure-cancel', label: 'Cancel', hotkey: '4', plain: true, ...(c.busy === 'saving' ? inert : { onPress: () => act.cancel() }) }),
-          Box({ flexGrow: 1 }),
-          Text({ dimColor: true, wrap: 'truncate-end', children: 'new sessions use it; running ones keep theirs' }),
-        ],
+        children: present([
+          save
+            ? Button({ key: 'configure-save', label: c.busy === 'saving' ? 'Saving…' : 'Save', hotkey: '1', plain: true, ...(canSave(c) ? { onPress: () => act.save() } : inert) })
+            : null,
+          awsStep ? Button({ key: 'configure-check', label: 'Check', hotkey: '1', plain: true, ...(c.busy ? inert : { onPress: () => act.check() }) }) : null,
+          c.step === 'where' ? null : Button({ key: 'configure-back', label: 'Back', hotkey: '8', plain: true, ...(c.busy ? inert : { onPress: () => act.back() }) }),
+          Button({ key: 'configure-cancel', label: 'Cancel', hotkey: '9', plain: true, ...(c.busy === 'saving' ? inert : { onPress: () => act.cancel() }) }),
+        ]),
       }),
-      Text({
-        dimColor: true,
-        wrap: 'truncate-end',
-        children: server
-          ? '1 API · 2 own endpoint · ctrl+x tab, then type the address and Enter to check · 3 save · 4 cancel'
-          : '1 API · 2 own endpoint · 3 save · 4 cancel',
-      }),
+      Text({ dimColor: true, wrap: 'truncate-end', children: footerOf(c) }),
     ]),
   })
+}
+
+/** What the confirm step adds after the endpoint: its key, or its AWS profile. */
+function confirmAside(c: Configuring): string {
+  if (c.platform === 'azure') {
+    return c.key !== null ? ', with the key you entered' : c.shown.key_set ? ', with the saved key' : ', without a key'
+  }
+  if (c.platform === 'sagemaker') {
+    return c.profile ? `, signed with the AWS profile ${c.profile}` : ', signed with your default AWS credentials'
+  }
+  return ''
+}
+
+/** The endpoint being checked, as the card names it. */
+function targetLabel(c: Configuring): string {
+  return c.platform === 'sagemaker' ? `${c.name.trim()} in ${c.region}` : c.address.trim()
+}
+
+/** The keys line under the card, for the step. */
+function footerOf(c: Configuring): string {
+  switch (c.step) {
+    case 'where':
+      return '1–4 pick · 9 cancel'
+    case 'region':
+    case 'aws':
+      return `ctrl+x tab, then ↑↓ and Enter to pick${c.step === 'aws' ? ' · 1 check' : ''} · 8 back · 9 cancel`
+    case 'confirm':
+      return '1 save · 8 back · 9 cancel'
+    default:
+      return 'ctrl+x tab, then type and Enter · 8 back · 9 cancel'
+  }
 }
 
 /**

@@ -800,14 +800,17 @@ class _SageMakerMixin(_RetryMixin):
         `_call_server` retries what is worth it; a retry of boto3's would send a
         fit again. It waits as long as SageMaker lets a real-time request run.
         """
-        region = self.region_name
+        region, profile = self.region_name, settings.aws_profile()
         cached = getattr(self, "_cached_client", None)
-        if cached is not None and cached.meta.region_name == region:
+        if cached is not None and getattr(self, "_cached_for", None) == (
+            region,
+            profile,
+        ):
             return cached
-        import boto3
         from botocore.config import Config
 
-        self._cached_client = boto3.Session(region_name=region).client(
+        self._cached_for = (region, profile)
+        self._cached_client = settings.aws_session(region, profile).client(
             "sagemaker-runtime",
             config=Config(
                 connect_timeout=10,
@@ -816,6 +819,12 @@ class _SageMakerMixin(_RetryMixin):
             ),
         )
         return self._cached_client
+
+    def __getstate__(self) -> dict:
+        """No client and no endpoint in a saved model: they are read where it runs."""
+        state = super().__getstate__()
+        state.pop("_cached_for", None)
+        return state
 
     def _build_tabpfn_config(self) -> dict:
         config = super()._build_tabpfn_config()

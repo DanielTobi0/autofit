@@ -278,19 +278,74 @@ def _script(*answers: str) -> Callable[[str], str]:
     return read
 
 
-def test_ask__own_server__asks_again_until_it_answers_then_saves(
+def test_ask__container__asks_again_until_it_answers_then_saves_on_yes(
     config_file: Path,
 ) -> None:
     said: list[str] = []
     with fake_tabpfn_server() as server:
         out = configure.ask(
-            read=_script("2", "127.0.0.1:9", server.url),
+            read=_script("2", "127.0.0.1:9", server.url, "y"),
             say=said.append,
-            read_secret=_script("", ""),
+            read_secret=_script(),
         )
     assert out["saved"] and out["url"] == server.url + "/predict"
     assert settings.tabpfn().url == server.url + "/predict"
     assert any(line.startswith("✗ no answer from http://127.0.0.1:9") for line in said)
+    assert "✓ TabPFN-4 available (v3.5, v4), 2 GPUs" in said
+
+
+def test_ask__azure__the_url_then_the_key_unechoed(config_file: Path) -> None:
+    said: list[str] = []
+    with fake_tabpfn_server() as server:
+        server.key = "k1"
+        out = configure.ask(
+            read=_script("3", server.url, ""),
+            say=said.append,
+            read_secret=_script("k1"),
+        )
+    assert out["saved"] and out["key_set"]
+    assert settings.tabpfn_key() == "k1"
+    assert not any("k1" in line for line in said)
+
+
+def test_ask__a_passing_check_not_confirmed__nothing_saved(config_file: Path) -> None:
+    with fake_tabpfn_server() as server:
+        out = configure.ask(
+            read=_script("2", server.url, "n"),
+            say=lambda _: None,
+            read_secret=_script(),
+        )
+    assert out == {"saved": False, "text": "Nothing changed."}
+    assert not config_file.exists()
+
+
+def test_ask__sagemaker__region_name_and_profile(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checked: list[tuple[str, str | None]] = []
+
+    def check(url: str, **kwargs: object) -> settings.ServerCheck:
+        checked.append((url, kwargs.get("aws_profile")))  # type: ignore[arg-type]
+        return settings.ServerCheck(True, "TabPFN-4 answered a test prediction")
+
+    monkeypatch.setattr(settings, "check_server", check)
+    monkeypatch.setattr(
+        configure,
+        "aws",
+        lambda profile=None: {
+            "profiles": ["default", "mfa"],
+            "profile": profile or "default",
+            "region": "eu-west-1",
+            "identity": {"arn": "arn:aws:iam::1:user/me"},
+        },
+    )
+    said: list[str] = []
+    out = configure.ask(read=_script("4", "", "tabpfn-4", "mfa", "y"), say=said.append)
+    assert out["saved"] and out["url"] == "sagemaker://eu-west-1/tabpfn-4"
+    assert checked == [("sagemaker://eu-west-1/tabpfn-4", "mfa")]
+    assert settings.aws_profile() == "mfa"
+    assert "Signed in as arn:aws:iam::1:user/me" in said
+    assert configure.show()["platform"] == "sagemaker"
 
 
 def test_ask__api_without_a_sign_in__offers_it(config_file: Path) -> None:
@@ -307,7 +362,7 @@ def test_ask__api_without_a_sign_in__offers_it(config_file: Path) -> None:
 def test_ask__an_empty_url_or_the_end_of_input__changes_nothing(
     config_file: Path,
 ) -> None:
-    assert configure.ask(read=_script("2", ""), say=lambda _: None)["saved"] is False
+    assert configure.ask(read=_script("3", ""), say=lambda _: None)["saved"] is False
     assert (
         configure.ask(read=_script(), say=lambda _: None)["text"] == "Nothing changed."
     )
@@ -432,7 +487,7 @@ class _FakeAWS:
     def __init__(self, runtime: object, status: str = "InService") -> None:
         self.runtime, self.status = runtime, status
 
-    def __call__(self, region_name: str) -> _FakeAWS:
+    def __call__(self, region_name: str, **_: object) -> _FakeAWS:
         self.region = region_name
         return self
 
@@ -494,3 +549,40 @@ def test_check_server__sagemaker_with_an_aws_profile_not_there__refused_not_rais
         "AWS cannot sign for the SageMaker endpoint tabpfn-4 in us-east-1: "
     )
     assert "not-there" in check.detail
+
+
+def test_aws_profile__the_variable_then_saved__pinned_with_a_sagemaker_url(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert settings.aws_profile() is None
+    settings.save_aws_profile("mfa")
+    assert settings.aws_profile() == "mfa"
+    assert settings.pin_environment("sagemaker://us-east-1/ep") == {
+        settings.URL_VARIABLE: "sagemaker://us-east-1/ep",
+        settings.PROFILE_VARIABLE: "mfa",
+    }
+    assert settings.pin_environment("http://box/predict") == {
+        settings.URL_VARIABLE: "http://box/predict"
+    }
+    monkeypatch.setenv(settings.PROFILE_VARIABLE, "other")
+    assert settings.aws_profile() == "other"
+
+
+def test_configure__another_endpoint__the_aws_profile_dropped(
+    config_file: Path,
+) -> None:
+    configure.use_server("sagemaker://us-east-1/ep", aws_profile="mfa", check=False)
+    assert settings.aws_profile() == "mfa"
+    with pytest.raises(ValueError, match="SageMaker endpoint only"):
+        configure.use_server("gpu-box:8080", aws_profile="mfa", check=False)
+    configure.use_server("gpu-box:8080", check=False)
+    assert settings.aws_profile() is None
+
+
+def test__main__configure_aws__without_credentials__says_so(
+    config_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["configure", "--aws", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["identity"] is None and "no AWS credentials" in out["error"]
+    assert "us-east-1" in out["regions"]

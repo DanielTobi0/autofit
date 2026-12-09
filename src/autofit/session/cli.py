@@ -345,22 +345,30 @@ def _configure(args: argparse.Namespace) -> dict:
     """`autofit configure`: by its flags, else by asking in a terminal."""
     from autofit import configure
 
-    if (args.check_only or args.no_check or args.tabpfn_key_stdin) and not (
-        args.tabpfn_url
-    ):
+    if (
+        args.check_only or args.no_check or args.tabpfn_key_stdin
+    ) and not args.tabpfn_url:
         raise ValueError(
             "--check-only, --no-check and --tabpfn-key-stdin go with --tabpfn-url"
         )
+    if args.aws_profile and not (args.tabpfn_url or args.aws):
+        raise ValueError("--aws-profile goes with --tabpfn-url or --aws")
     if args.check_only and args.no_check:
         raise ValueError("--check-only and --no-check exclude each other")
     if args.show:
         return configure.show()
+    if args.aws:
+        return configure.aws(args.aws_profile)
     if args.tabpfn_url:
         # Read whole, so a key never shows in the process list or the shell's
         # history; an empty one removes the key saved.
         key = sys.stdin.read().strip() if args.tabpfn_key_stdin else None
         return configure.use_server(
-            args.tabpfn_url, key=key, check=not args.no_check, save=not args.check_only
+            args.tabpfn_url,
+            key=key,
+            aws_profile=args.aws_profile,
+            check=not args.no_check,
+            save=not args.check_only,
         )
     if args.tabpfn_api:
         return configure.use_api()
@@ -795,6 +803,12 @@ def _parser() -> argparse.ArgumentParser:
         "or sagemaker://<region>/<endpoint-name>",
     )
     choice.add_argument(
+        "--aws",
+        action="store_true",
+        help="only list the AWS profiles and SageMaker regions, and who the profile "
+        "signs in as (for /af configure)",
+    )
+    choice.add_argument(
         "--tabpfn-api",
         action="store_true",
         help="use the Prior Labs TabPFN API (sign in with `autofit login`)",
@@ -814,6 +828,12 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="with --tabpfn-url: read the endpoint's key (Azure, or a container "
         "behind one) from standard input; empty removes the saved key",
+    )
+    configure.add_argument(
+        "--aws-profile",
+        metavar="NAME",
+        help="with a sagemaker:// --tabpfn-url: the AWS profile that signs its "
+        "requests, saved with it; with --aws: whose identity to show",
     )
     start = add("start", "start the Autofit loop on a CSV; returns at once")
     start.add_argument("data", help="a CSV with the target column")

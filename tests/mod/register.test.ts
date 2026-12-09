@@ -26,6 +26,10 @@ import {
   cellWidth,
   clip,
   configuredOf,
+  configureStart,
+  SETUP_TOOL,
+  SETUP_TOOL_OPENED,
+  awsInfoOf,
   doctorNotice,
   doctorText,
   layoutRows,
@@ -280,6 +284,8 @@ function world(on: On, current: () => Status | null, options: Options = {}) {
   /** What each `autofit` run got on its standard input, by its argv. */
   const stdins: { argv: string[]; stdin: string | undefined }[] = []
   const registered: string[] = []
+  /** The tools the mod registered for Claude. */
+  const tools: string[] = []
   const toasts: string[] = []
   const open = new Set<string>()
   const prompts: { text: string; context?: readonly string[]; origin: { kind: string } }[] = []
@@ -310,6 +316,10 @@ function world(on: On, current: () => Status | null, options: Options = {}) {
   on('store.set', ($, e) => {
     store.set(e.key, e.value)
     return { value: undefined }
+  })
+  on('tool.register', ($, e) => {
+    tools.push(e.name)
+    return { value: { tool: `mcp__autofit__${e.name}`, dispose: async () => undefined } }
   })
   on('command.register', ($, e) => {
     registered.push(e.name)
@@ -463,6 +473,7 @@ function world(on: On, current: () => Status | null, options: Options = {}) {
     reads: () => runs.filter(r => r[1] === 'status').length,
     ran: (verb: string) => runs.filter(r => r[1] === verb),
     stdins,
+    tools,
   }
 }
 
@@ -3879,36 +3890,46 @@ describe('glyphs', () => {
 
 describe('/af configure', () => {
   const CONFIG_FILE = '/home/u/.autofit/config.json'
+  const AZURE = 'https://ep.eastus.inference.ml.azure.com/predict'
   /** `autofit configure --show --json` for the Prior Labs API, signed in unless said. */
   const onApi = (signedIn = true) => ({
     tabpfn: 'api',
     url: null,
+    platform: 'api',
+    key_set: false,
+    aws_profile: null,
     source: 'default',
     config_file: CONFIG_FILE,
     signed_in: signedIn,
     text: 'Autofit uses the Prior Labs TabPFN API.',
   })
-  /** The same for a server saved with `autofit configure`. */
-  const onServer = (url = 'http://old-box:8080', source = 'file') => ({
+  /** The same for a container saved with `autofit configure`. */
+  const onServer = (url = 'http://old-box:8080/predict', source = 'file') => ({
+    ...onApi(false),
     tabpfn: 'server',
     url,
+    platform: 'container',
     source,
-    config_file: CONFIG_FILE,
-    signed_in: false,
     text: `Autofit uses your TabPFN server at ${url}.`,
   })
-  const CHECKED = {
-    tabpfn: 'server',
-    url: 'http://gpu-box:8080',
-    saved: false,
-    check: { ok: true, models: ['v3.5', 'v3.5-fast', 'v4'], default_model: 'v4', devices: ['cuda:0', 'cuda:1'], detail: 'TabPFN-4 available (v3.5, v3.5-fast, v4), 2 GPUs' },
-    text: 'http://gpu-box:8080 answers: TabPFN-4 available.',
+  const DETAIL = 'TabPFN-4 available (v3.5, v4), 2 GPUs'
+  const AWS = {
+    profiles: ['default', 'mfa'],
+    profile: 'default',
+    region: 'us-east-1',
+    regions: ['eu-west-1', 'us-east-1'],
+    identity: { account: '1', arn: 'arn:aws:iam::1:user/default' },
+    error: null,
   }
   const refused = (error: string): Answer => ({ exitCode: 1, stdout: `${JSON.stringify({ error })}\n`, stderr: '' })
   /** The `configure` runs of a world, without the `autofit` and the `--json`. */
   const configureRuns = (w: { ran: (verb: string) => string[][] }) => w.ran('configure').map(r => r.slice(2).filter(a => a !== '--json'))
 
-  /** A world whose `autofit configure` answers as the CLI does: `--show` from `shown()`, a check of gpu-box passes. */
+  /**
+   * A world whose `autofit configure` answers as the CLI does: `--show` from
+   * `shown()`; gpu-box answers; the Azure endpoint wants a key; the SageMaker
+   * endpoint tabpfn-4 is there; `--aws` lists two profiles.
+   */
   function configured(on: On, shown: () => object, options: Options = {}, current: () => Status | null = () => FITTING) {
     return world(on, current, {
       ...options,
@@ -3923,19 +3944,28 @@ describe('/af configure', () => {
         if (argv[2] === '--show') {
           return ok(shown())
         }
+        if (argv[2] === '--aws') {
+          const profile = argv[4] ?? 'default'
+          return ok({ ...AWS, profile, identity: { account: '1', arn: `arn:aws:iam::1:user/${profile}` } })
+        }
         if (argv[2] === '--tabpfn-api') {
-          return ok({ tabpfn: 'api', url: null, saved: true, signed_in: (shown() as { signed_in: boolean }).signed_in, text: 'Autofit uses the Prior Labs TabPFN API.' })
+          return ok({ tabpfn: 'api', url: null, saved: true, signed_in: (shown() as { signed_in: boolean }).signed_in, text: '' })
         }
         const url = argv[3] ?? ''
-        if (!url.includes('gpu-box')) {
-          return refused(`no answer from http://${url}: connection refused`)
+        const answer = (normalized: string) =>
+          ok({ tabpfn: 'server', url: normalized, saved: !argv.includes('--check-only'), check: { ok: true, detail: DETAIL }, text: '' })
+        if (url === AZURE) {
+          return argv.includes('--tabpfn-key-stdin') ? answer(AZURE) : refused(`${AZURE} needs a key (HTTP 403): give it with …`)
         }
-        return ok({ ...CHECKED, saved: !argv.includes('--check-only'), ...(argv.includes('--check-only') ? {} : { config_file: CONFIG_FILE }) })
+        if (url.startsWith('sagemaker://')) {
+          return url.endsWith('/tabpfn-4') ? answer(url) : refused(`there is no SageMaker endpoint ${url.split('/').at(-1)} in eu-west-1: not found`)
+        }
+        return url.includes('gpu-box') ? answer(`http://${url.replace(/^https?:\/\//, '')}/predict`) : refused(`no answer from http://${url}: connection refused`)
       },
     })
   }
 
-  test('opens the card on what Autofit uses now: the server chosen, its URL in the field; the approval card waits behind it', async ($, on) => {
+  test('opens on step 1, where TabPFN runs, the one in use marked; the approval card waits behind it', async ($, on) => {
     const w = configured(on, () => onServer())
 
     await $.session.start(SESSION)
@@ -3944,105 +3974,176 @@ describe('/af configure', () => {
 
     expect(text).toBe(CONFIGURE_OPEN)
     expect(configureRuns(w)).toEqual([['--show']])
-    expect(card).toContain('Which TabPFN should Autofit use?')
-    expect(card).toContain('Prior Labs TabPFN API')
-    expect(card).toContain('Your own TabPFN endpoint')
+    expect(card).toContain('Where does TabPFN run?')
+    expect(card).toContain('My own container')
+    expect(card).toContain('a server you run, such as localhost:8080 (now)')
     expect(card).toContain(CONFIG_FILE)
-    // The field is drawn, so the server is the choice, holding the saved URL.
-    expect(inputOf(await $.ui.render(BAND), 'tabpfn-url')?.props?.value).toBe('http://old-box:8080')
-    expect(focusOrder(await $.ui.render(BAND))).toEqual(['tabpfn-api', 'tabpfn-server', 'tabpfn-url', 'tabpfn-key', 'configure-save', 'configure-cancel'])
+    expect(focusOrder(await $.ui.render(BAND))).toEqual(['tabpfn-api', 'tabpfn-container', 'tabpfn-azure', 'tabpfn-sagemaker', 'configure-cancel'])
   })
 
-  test('a server: Save does nothing before a check passes; Enter checks the URL, then Save saves it and the card closes', async ($, on) => {
+  test('a container: its address, checked on Enter, then confirmed and saved; the card closes', async ($, on) => {
     const w = configured(on, () => onApi())
 
     await $.session.start(SESSION)
     await $.command.run(typed('configure'))
     await $.ui.render(BAND)
-    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-server' })
-    expect(textOf(await $.ui.render(BAND))).toContain('Endpoint')
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-container' })
+    const address = await $.ui.render(BAND)
+    expect(textOf(address)).toContain('2 of 3')
+    expect(inputOf(address, 'tabpfn-url')?.props?.value).toBe('http://localhost:8080')
+    expect(focusOrder(address)).not.toContain('configure-save')
 
-    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
-    expect(configureRuns(w)).toEqual([['--show']])
+    await $.ui.render(BAND)
 
     await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'gpu-box:8080' })
     expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080', '--check-only'])
-    expect(textOf(await $.ui.render(BAND))).toContain('✓ http://gpu-box:8080 answers: TabPFN-4 available (v3.5, v3.5-fast, v4), 2 GPUs')
+    const confirm = textOf(await $.ui.render(BAND))
+    expect(confirm).toContain('3 of 3')
+    expect(confirm).toContain(`✓ ${DETAIL}`)
+    expect(confirm).toContain('Autofit will use your server at http://gpu-box:8080/predict.')
+
+    await $.ui.render(BAND)
 
     await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
-    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080'])
-    expect(textOf(await $.ui.render(BAND))).not.toContain('Which TabPFN')
-    expect(w.statuses.at(-1)).toBe('TabPFN: your server at http://gpu-box:8080')
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080', '--no-check'])
+    expect(textOf(await $.ui.render(BAND))).not.toContain('Where does TabPFN run?')
+    expect(w.statuses.at(-1)).toBe('TabPFN: your server at http://gpu-box:8080/predict')
   })
 
-  test('a key: Enter holds it, never drawn, and sends it on standard input to the check and the save', async ($, on) => {
+  test('a failed check: the reason on the step it faults, nothing saved; Back keeps the answer', async ($, on) => {
     const w = configured(on, () => onApi())
 
     await $.session.start(SESSION)
     await $.command.run(typed('configure'))
     await $.ui.render(BAND)
-    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-server' })
-    await $.ui.render(BAND)
-    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'gpu-box:8080', kind: 'change' })
-    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-key', text: 'k-secret' })
-
-    const card = textOf(await $.ui.render(BAND))
-    expect(card).not.toContain('k-secret')
-    expect(card).toContain('key entered (not shown)')
-    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080', '--check-only', '--tabpfn-key-stdin'])
-    expect(w.stdins.at(-1)?.stdin).toBe('k-secret')
-    expect(w.stdins.flatMap(r => r.argv).join(' ')).not.toContain('k-secret')
-
-    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
-    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080', '--tabpfn-key-stdin'])
-    expect(w.stdins.at(-1)?.stdin).toBe('k-secret')
-  })
-
-  test('a SageMaker endpoint: no key field, and no key sent', async ($, on) => {
-    const w = configured(on, () => onApi(), {
-      answer: argv =>
-        argv[1] === 'configure' && argv[3]?.startsWith('sagemaker://')
-          ? ok({ ...CHECKED, url: argv[3], saved: !argv.includes('--check-only') })
-          : undefined,
-    })
-
-    await $.session.start(SESSION)
-    await $.command.run(typed('configure'))
-    await $.ui.render(BAND)
-    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-server' })
-    await $.ui.render(BAND)
-    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'sagemaker://us-east-1/ep' })
-
-    const card = textOf(await $.ui.render(BAND))
-    expect(card).toContain('SageMaker signs with your AWS credentials')
-    expect(card).not.toContain('Key ')
-    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'sagemaker://us-east-1/ep', '--check-only'])
-    expect(w.stdins.at(-1)?.stdin).toBeUndefined()
-
-    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
-    expect(w.statuses.at(-1)).toBe('TabPFN: your SageMaker endpoint at sagemaker://us-east-1/ep')
-  })
-
-  test('a failed check: the reason in the card, and Save stays off; a passing check no longer counts once the URL is changed', async ($, on) => {
-    const w = configured(on, () => onApi())
-
-    await $.session.start(SESSION)
-    await $.command.run(typed('configure'))
-    await $.ui.render(BAND)
-    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-server' })
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-container' })
     await $.ui.render(BAND)
     await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'other-box:8080' })
 
-    expect(textOf(await $.ui.render(BAND))).toContain('✗ no answer from http://other-box:8080: connection refused')
-    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
-    expect(configureRuns(w).filter(r => !r.includes('--check-only') && r[0] !== '--show')).toEqual([])
+    const card = await $.ui.render(BAND)
+    expect(textOf(card)).toContain('✗ no answer from http://other-box:8080: connection refused')
+    expect(inputOf(card, 'tabpfn-url')?.props?.value).toBe('other-box:8080')
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'configure-back' })
+    expect(textOf(await $.ui.render(BAND))).toContain('Where does TabPFN run?')
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-container' })
+    expect(inputOf(await $.ui.render(BAND), 'tabpfn-url')?.props?.value).toBe('other-box:8080')
+    expect(configureRuns(w).filter(r => r.includes('--no-check'))).toEqual([])
+  })
 
-    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'gpu-box:8080' })
-    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'gpu-box:9090', kind: 'change' })
-    const card = textOf(await $.ui.render(BAND))
-    expect(card).not.toContain('✓')
+  test('Azure: the scoring URL, then the key, held and never drawn, sent on standard input', async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-azure' })
+    expect(textOf(await $.ui.render(BAND))).toContain('Consume → REST endpoint')
+    await $.ui.render(BAND)
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: AZURE })
+    expect(configureRuns(w)).toEqual([['--show']]) // on to the key, nothing checked yet
+    expect(textOf(await $.ui.render(BAND))).toContain('3 of 4')
+
+    await $.ui.render(BAND)
+
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-key', text: 'k-secret' })
+    const confirm = textOf(await $.ui.render(BAND))
+    expect(confirm).not.toContain('k-secret')
+    expect(confirm).toContain('Autofit will use your Azure endpoint at ' + AZURE + ', with the key you entered.')
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', AZURE, '--check-only', '--tabpfn-key-stdin'])
+    expect(w.stdins.at(-1)?.stdin).toBe('k-secret')
+    expect(w.stdins.flatMap(r => r.argv).join(' ')).not.toContain('k-secret')
+
+    await $.ui.render(BAND)
+
     await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
-    expect(configureRuns(w).filter(r => !r.includes('--check-only') && r[0] !== '--show')).toEqual([])
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', AZURE, '--tabpfn-key-stdin', '--no-check'])
+    expect(w.stdins.at(-1)?.stdin).toBe('k-secret')
+  })
+
+  test('Azure without a key: the refusal back on the key step', async ($, on) => {
+    configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    await $.command.run(typed(`configure azure ${AZURE}`))
+    expect(focusOrder(await $.ui.render(BAND))).toContain('tabpfn-key')
+    await $.ui.render(BAND)
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-key', text: '' })
+
+    const card = textOf(await $.ui.render(BAND))
+    expect(card).toContain('needs a key (HTTP 403)')
+    expect(card).toContain("The endpoint's key")
+  })
+
+  test('SageMaker: region, name and AWS profile, who it signs in as, then the check and the save', async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-sagemaker' })
+    expect(configureRuns(w).at(-1)).toEqual(['--aws'])
+    await $.ui.render(BAND)
+    await $.ui.select({ plugin: 'autofit', key: 'aws-region', value: 'eu-west-1' })
+    expect(textOf(await $.ui.render(BAND))).toContain("The endpoint's name, in eu-west-1")
+    await $.ui.render(BAND)
+    await $.ui.input({ plugin: 'autofit', key: 'aws-endpoint', text: 'tabpfn-4' })
+    expect(textOf(await $.ui.render(BAND))).toContain('✓ signed in as arn:aws:iam::1:user/default')
+
+    await $.ui.render(BAND)
+
+    await $.ui.select({ plugin: 'autofit', key: 'aws-profile', value: 'mfa' })
+    expect(configureRuns(w).at(-1)).toEqual(['--aws', '--aws-profile', 'mfa'])
+    expect(textOf(await $.ui.render(BAND))).toContain('✓ signed in as arn:aws:iam::1:user/mfa')
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'configure-check' })
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'sagemaker://eu-west-1/tabpfn-4', '--check-only', '--aws-profile', 'mfa'])
+    expect(textOf(await $.ui.render(BAND))).toContain('signed with the AWS profile mfa.')
+    expect(w.stdins.at(-1)?.stdin).toBeUndefined()
+
+    await $.ui.render(BAND)
+
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'sagemaker://eu-west-1/tabpfn-4', '--aws-profile', 'mfa', '--no-check'])
+    expect(w.statuses.at(-1)).toBe('TabPFN: your SageMaker endpoint tabpfn-4 in eu-west-1')
+  })
+
+  test('SageMaker, an endpoint that is not there: back to its name', async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure sagemaker sagemaker://eu-west-1/missing'))
+    await w.clock.advance(TICK) // AWS answers
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'configure-check' })
+
+    const card = await $.ui.render(BAND)
+    expect(textOf(card)).toContain('✗ there is no SageMaker endpoint missing in eu-west-1')
+    expect(inputOf(card, 'aws-endpoint')?.props?.value).toBe('missing')
+  })
+
+  test('/af configure <address>: the platform from the address, a container checked at once', async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure gpu-box:8080'))
+    await w.clock.advance(TICK)
+
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080', '--check-only'])
+    expect(focusOrder(await $.ui.render(BAND))).toContain('configure-save')
+  })
+
+  test("Claude's tool: the card opens at the step asked for, and Claude is told to leave the key to the user", async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    expect(w.tools).toEqual([SETUP_TOOL])
+    const answer = (await claudeCalls($, { tool: `mcp__autofit__${SETUP_TOOL}`, platform: 'azure', address: AZURE })) as { result?: unknown }
+
+    expect(answer.result).toBe(SETUP_TOOL_OPENED)
+    expect(focusOrder(await $.ui.render(BAND))).toContain('tabpfn-key')
+    expect(configureRuns(w)).toEqual([['--show']])
   })
 
   test('the Prior Labs API without a sign-in: saved, then the sign-in starts with its code under the prompt', async ($, on) => {
@@ -4059,13 +4160,14 @@ describe('/af configure', () => {
     await $.command.run(typed('configure'))
     await $.ui.render(BAND)
     await $.ui.press({ plugin: 'autofit', key: 'tabpfn-api' })
+    expect(textOf(await $.ui.render(BAND))).toContain('you sign in after saving')
     await $.ui.render(BAND)
     await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
 
     expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-api'])
     expect(w.ran('login').map(r => r[2])).toEqual(['--start', '--finish'])
     expect(w.statuses.at(-1)).toBe('approve code BCDF-GHJK at https://platform.example/device')
-    expect(textOf(await $.ui.render(BAND))).not.toContain('Which TabPFN')
+    expect(textOf(await $.ui.render(BAND))).not.toContain('Where does TabPFN run?')
   })
 
   test('the Prior Labs API, signed in: saved, said for a moment, then the doctor runs again', async ($, on) => {
@@ -4075,7 +4177,7 @@ describe('/af configure', () => {
     await $.ui.render(footer(true))
     await w.clock.advance(SCAN_MS)
     const doctors = w.ran('doctor').length
-    await $.command.run(typed('configure'))
+    await $.command.run(typed('configure api'))
     await $.ui.render(BAND)
     await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
 
@@ -4092,11 +4194,12 @@ describe('/af configure', () => {
     await w.clock.advance(TICK)
     await $.command.run(typed('configure'))
     expect(textOf(await $.ui.render(BAND))).not.toContain('waits for your decision')
+    await $.ui.render(BAND)
     await $.ui.press({ plugin: 'autofit', key: 'configure-cancel' })
 
     expect(configureRuns(w)).toEqual([['--show']])
     const card = textOf(await $.ui.render(BAND))
-    expect(card).not.toContain('Which TabPFN')
+    expect(card).not.toContain('Where does TabPFN run?')
     expect(card).toContain('waits for your decision')
   })
 
@@ -4109,19 +4212,19 @@ describe('/af configure', () => {
     await w.clock.advance(TICK)
     expect(textOf(await $.ui.render(BAND))).toContain('waits for your decision')
     await $.command.run(typed('configure'))
-    expect(textOf(await $.ui.render(BAND))).toContain('Which TabPFN')
+    expect(textOf(await $.ui.render(BAND))).toContain('Where does TabPFN run?')
     await $.prompt.submit(prompt('1'))
 
     expect(w.ran('approve')).toEqual([])
   })
 
   test('AUTOFIT_TABPFN_URL set: the card says it comes first', async ($, on) => {
-    configured(on, () => onServer('http://env-box:8080', 'variable'))
+    configured(on, () => onServer('http://env-box:8080/predict', 'variable'))
 
     await $.session.start(SESSION)
     await $.command.run(typed('configure'))
 
-    expect(textOf(await $.ui.render(BAND))).toContain('AUTOFIT_TABPFN_URL is set (http://env-box:8080) and comes first')
+    expect(textOf(await $.ui.render(BAND))).toContain('AUTOFIT_TABPFN_URL is set (http://env-box:8080/predict) and comes first')
   })
 
   test('AUTOFIT_TABPFN_URL=api: the card names it, not an empty URL', async ($, on) => {
@@ -4133,16 +4236,17 @@ describe('/af configure', () => {
     expect(textOf(await $.ui.render(BAND))).toContain('AUTOFIT_TABPFN_URL is set (api) and comes first')
   })
 
-  test('a saved setting that is not a URL: the card opens on the server, with the reason, to fix it', async ($, on) => {
-    const error = "/home/u/.autofit/config.json: the TabPFN server URL must start with http:// or https://, not 'ftp://x'"
-    configured(on, () => ({ ...onServer(), url: null, error }))
+  test('a saved setting that is not a URL: the card opens on step 1, with the reason, to fix it', async ($, on) => {
+    const error = "/home/u/.autofit/config.json: the TabPFN endpoint must start with http://, https:// or sagemaker://, not 'ftp://x'"
+    configured(on, () => ({ ...onServer(), url: null, platform: null, error }))
 
     await $.session.start(SESSION)
     const { text } = await $.command.run(typed('configure'))
 
     expect(text).toBe(CONFIGURE_OPEN)
-    expect(textOf(await $.ui.render(BAND))).toContain(`The TabPFN setting is not valid: ${error}`)
-    expect(inputOf(await $.ui.render(BAND), 'tabpfn-url')?.props?.value).toBe('')
+    const card = textOf(await $.ui.render(BAND))
+    expect(card).toContain(`The TabPFN setting is not valid: ${error}`)
+    expect(card).toContain('Where does TabPFN run?')
   })
 
   test('Cancel does nothing while a save is on its way: the save writes the file anyway', async ($, on) => {
@@ -4151,15 +4255,14 @@ describe('/af configure', () => {
     })
 
     await $.session.start(SESSION)
-    await $.command.run(typed('configure'))
+    await $.command.run(typed('configure api'))
     await $.ui.render(BAND)
     await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+    await $.ui.render(BAND)
     await $.ui.press({ plugin: 'autofit', key: 'configure-cancel' })
 
     expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-api'])
-    const card = textOf(await $.ui.render(BAND))
-    expect(card).toContain('Which TabPFN')
-    expect(card).toContain('Saving…')
+    expect(textOf(await $.ui.render(BAND))).toContain('Saving…')
   })
 
   test('where no card is drawn: how to configure instead, and no run', async ($, on) => {
@@ -4186,12 +4289,18 @@ describe('/af configure', () => {
     expect(SERVER_SETTING_NOT_VALID.length).toBeLessThanOrEqual(80)
   })
 
-  test('configuredOf and serverCheckOf: the CLI answers read, an error kept as the reason', () => {
-    expect(configuredOf(ok(onServer()))).toMatchObject({ tabpfn: 'server', url: 'http://old-box:8080', source: 'file' })
+  test('the CLI answers read, an error kept as the reason; the words after /af configure', () => {
+    expect(configuredOf(ok(onServer()))).toMatchObject({ tabpfn: 'server', url: 'http://old-box:8080/predict', platform: 'container', source: 'file' })
     expect(configuredOf({ exitCode: 1, stdout: '{"error": "x"}', stderr: '' })).toBeNull()
-    expect(serverCheckOf('gpu-box:8080', ok(CHECKED))).toEqual({ typed: 'gpu-box:8080', key: null, url: 'http://gpu-box:8080', ok: true, detail: 'http://gpu-box:8080 answers: TabPFN-4 available (v3.5, v3.5-fast, v4), 2 GPUs' })
-    expect(serverCheckOf('x', refused('this server has no TabPFN-4 (it has v3.5)'), 'k1')).toEqual({ typed: 'x', key: 'k1', url: null, ok: false, detail: 'this server has no TabPFN-4 (it has v3.5)' })
-    expect(configuredOf(ok({ ...onServer('sagemaker://us-east-1/ep'), kind: 'sagemaker', key_set: false }))).toMatchObject({ kind: 'sagemaker', key_set: false })
-    expect(configuredOf(ok(onApi()))).toMatchObject({ kind: null, key_set: false })
+    expect(serverCheckOf('gpu-box:8080', ok({ url: 'http://gpu-box:8080/predict', check: { ok: true, detail: DETAIL } }))).toEqual({ url: 'http://gpu-box:8080/predict', ok: true, detail: DETAIL })
+    expect(serverCheckOf('x', refused('this server has no TabPFN-4 (it has v3.5)'))).toEqual({ url: 'x', ok: false, detail: 'this server has no TabPFN-4 (it has v3.5)' })
+    expect(awsInfoOf(ok(AWS))).toEqual(AWS)
+    expect(awsInfoOf(refused('no'))).toBeNull()
+    expect(configureStart('')).toEqual({ platform: null, address: '' })
+    expect(configureStart('azure')).toEqual({ platform: 'azure', address: '' })
+    expect(configureStart(AZURE)).toEqual({ platform: 'azure', address: AZURE })
+    expect(configureStart('sagemaker://us-east-1/ep')).toEqual({ platform: 'sagemaker', address: 'sagemaker://us-east-1/ep' })
+    expect(configureStart('gpu-box:8080')).toEqual({ platform: 'container', address: 'gpu-box:8080' })
+    expect(configureStart('a b')).toBeNull()
   })
 })

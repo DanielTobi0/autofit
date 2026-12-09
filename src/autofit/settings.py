@@ -56,6 +56,9 @@ URL_VARIABLE = "AUTOFIT_TABPFN_URL"
 API = "api"
 # The endpoint's key, ahead of the key file.
 KEY_VARIABLE = "AUTOFIT_TABPFN_KEY"
+# Which AWS profile signs for a SageMaker endpoint, over the saved one; neither:
+# boto3's own choice (AWS_PROFILE, else the default).
+PROFILE_VARIABLE = "AUTOFIT_AWS_PROFILE"
 
 # The kinds of endpoint, as `TabPFN.kind` names them.
 HTTP = "http"
@@ -281,6 +284,86 @@ def save_tabpfn_url(url: str | None) -> Path:
     return _write(settings)
 
 
+def aws_profile() -> str | None:
+    """The AWS profile for a SageMaker endpoint: `AUTOFIT_AWS_PROFILE`, else saved.
+
+    None: boto3's own choice (AWS_PROFILE, else the default profile).
+    """
+    variable = os.environ.get(PROFILE_VARIABLE, "").strip()
+    if variable:
+        return variable
+    saved = _read().get("aws_profile")
+    return str(saved) if saved else None
+
+
+def save_aws_profile(profile: str | None) -> Path:
+    """Keep the AWS profile that signs for a SageMaker endpoint, or None; the file."""
+    settings = _read()
+    if profile:
+        settings["aws_profile"] = profile
+    else:
+        settings.pop("aws_profile", None)
+    return _write(settings)
+
+
+def aws_session(region: str | None = None, profile: str | None = None) -> object:
+    """A boto3 session signed by `profile`, else `aws_profile()`.
+
+    Raises:
+        botocore.exceptions.BotoCoreError: When the profile is not there.
+    """
+    import boto3
+
+    return boto3.Session(
+        profile_name=profile or aws_profile() or None, region_name=region
+    )
+
+
+def aws_info(profile: str | None = None) -> dict:
+    """What the SageMaker steps of `/af configure` offer, and who AWS says you are.
+
+    The profiles in the AWS config, the one `profile` names (else the one in use),
+    the regions SageMaker runs in, the profile's default region, and its identity
+    (account and ARN), or why there is none.
+    """
+    try:
+        import boto3
+        from botocore.config import Config
+        from botocore.exceptions import BotoCoreError, ClientError
+    except ImportError:
+        return {"error": "boto3 is not installed: reinstall Autofit"}
+    base = boto3.Session()
+    chosen = profile or aws_profile() or os.environ.get("AWS_PROFILE") or None
+    out: dict = {
+        "profiles": sorted(base.available_profiles),
+        "profile": chosen or "default",
+        "saved_profile": _read().get("aws_profile"),
+        "regions": base.get_available_regions("sagemaker"),
+        "region": None,
+        "identity": None,
+        "error": None,
+    }
+    try:
+        session = boto3.Session(profile_name=chosen)
+        out["region"] = session.region_name
+        if session.get_credentials() is None:
+            out["error"] = (
+                f"no AWS credentials for the profile {out['profile']}: sign in with "
+                "`aws configure` or `aws sso login`"
+            )
+            return out
+        quick = Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 1})
+        sts = session.client(
+            "sts", region_name=session.region_name or "us-east-1", config=quick
+        )
+        who = sts.get_caller_identity()
+        out["identity"] = {"account": who.get("Account"), "arn": who.get("Arn")}
+    except (BotoCoreError, ClientError) as e:
+        code, message = _aws_error(e)
+        out["error"] = f"{code}: {message}" if code != type(e).__name__ else message
+    return out
+
+
 def save_tabpfn_key(key: str | None) -> Path:
     """Keep the endpoint's key, readable by the user alone, or remove it; the file."""
     path = key_file()
@@ -292,12 +375,22 @@ def save_tabpfn_key(key: str | None) -> Path:
 
 
 def pin_environment(url: str | None) -> dict[str, str]:
-    """The environment entry that makes a process use `url`, or the API for None."""
-    return {URL_VARIABLE: url or API}
+    """The environment entries that make a process use `url`, or the API for None.
+
+    For a SageMaker endpoint, also the AWS profile that signs for it now.
+    """
+    pinned = {URL_VARIABLE: url or API}
+    if url and url.startswith(_SAGEMAKER_PREFIX) and (profile := aws_profile()):
+        pinned[PROFILE_VARIABLE] = profile
+    return pinned
 
 
 def check_server(
-    url: str, *, key: str | None = None, use_saved_key: bool = True
+    url: str,
+    *,
+    key: str | None = None,
+    use_saved_key: bool = True,
+    aws_profile: str | None = None,
 ) -> ServerCheck:
     """Whether the endpoint at `url` (`normalize_url`) answers with TabPFN-4.
 
@@ -306,7 +399,8 @@ def check_server(
     model. When it does not (an older container, a platform that serves only the
     scoring path), a test prediction of a few rows does, as it does for a
     SageMaker endpoint, whose health only SageMaker reaches. The key is `key`,
-    else the saved one unless not `use_saved_key`. Follows no redirect.
+    else the saved one unless not `use_saved_key`. A SageMaker endpoint is
+    signed by `aws_profile`, else the one saved. Follows no redirect.
     """
     try:
         url = normalize_url(url)
@@ -315,7 +409,7 @@ def check_server(
     if key is None and use_saved_key:
         key = tabpfn_key()
     if url.startswith(_SAGEMAKER_PREFIX):
-        return _check_sagemaker(*sagemaker_parts(url))
+        return _check_sagemaker(*sagemaker_parts(url), profile=aws_profile)
     health = _health(url, key)
     if health is not None:
         return health
@@ -437,17 +531,18 @@ def _probe_http(url: str, key: str | None) -> ServerCheck:
     return _probe_answer(url, status, body, time.monotonic() - started)
 
 
-def _check_sagemaker(region: str, name: str) -> ServerCheck:
+def _check_sagemaker(
+    region: str, name: str, *, profile: str | None = None
+) -> ServerCheck:
     """The check of a SageMaker endpoint: its status, then a test prediction."""
     where = f"SageMaker endpoint {name} in {region}"
     try:
-        import boto3
         from botocore.config import Config
         from botocore.exceptions import BotoCoreError, ClientError
     except ImportError:
         return ServerCheck(False, "boto3 is not installed: reinstall Autofit")
     try:
-        session = boto3.Session(region_name=region)
+        session = aws_session(region, profile)
         credentials = session.get_credentials()
     except BotoCoreError as e:  # such as an AWS_PROFILE that is not there
         return ServerCheck(False, f"AWS cannot sign for the {where}: {e}")

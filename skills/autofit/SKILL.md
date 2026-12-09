@@ -56,16 +56,21 @@ check, with the endpoint's address, in place of the token's, and no
 `tabpfn_tokens_left`: never sign in or ask about TabPFN tokens for an endpoint.
 When there is no token yet and the user has said nothing about where TabPFN
 runs, ask once, before signing in: "the Prior Labs TabPFN API (Recommended)" or
-"your own TabPFN endpoint". For an endpoint, ask its address, or point them to
-`/af configure`, which asks the same in a card. When the user names it ("use our
-TabPFN at gpu-box:8080"), run `autofit configure --tabpfn-url <URL> --json`: it
-checks that the endpoint answers with TabPFN-4 (its health, else a test
-prediction of a few rows) and saves it only when the check passes; pass on its
-`error` when it fails. An endpoint's key (Azure) is never typed in the chat nor
-put on a command line: when the check says it needs a key, send the user to
-`/af configure` (its key field), to `autofit configure` in a terminal, which asks
-without echo, or to `AUTOFIT_TABPFN_KEY`. If they paste a key in the chat
-anyway, do not repeat it, and suggest they rotate it. `autofit configure
+"your own TabPFN endpoint". To set one up, call `open_tabpfn_setup` (a tool of
+the Autofit plugin, in the terminal): it opens `/af configure`'s guided card
+above the prompt, at the step for the platform (`container`, `azure`,
+`sagemaker`, or `api`) with the address the user gave filled in; the user
+answers the rest there, an Azure key and an AWS profile included, sees the
+check, and saves. Then say so in a line, and do not ask for the key yourself.
+Without that tool (not in a terminal), run `autofit configure --tabpfn-url
+<URL> --json` when the user names the endpoint ("use our TabPFN at
+gpu-box:8080"): it checks that the endpoint answers with TabPFN-4 (its health,
+else a test prediction of a few rows) and saves it only when the check passes;
+pass on its `error` when it fails. An endpoint's key (Azure) is never typed in
+the chat nor put on a command line: send the user to the card, to `autofit
+configure` in a terminal, which asks without echo, or to `AUTOFIT_TABPFN_KEY`.
+If they paste a key in the chat anyway, do not repeat it, and suggest they
+rotate it. `autofit configure
 --tabpfn-api --json` switches back to the API, and `autofit configure --show
 --json` says which is in use (`kind`: `http` or `sagemaker`; `key_set`). New
 sessions use the change; a running session keeps the TabPFN it started with. A
@@ -1222,7 +1227,7 @@ numbers from it as they are.
 | `predict` | `autofit predict -s ID new.csv [-o out.csv] [--table NAME=PATH]...` |
 | `score_session` | `autofit score -s ID test.csv [--table NAME=PATH]...` |
 | `check_setup` | `autofit doctor --tokens` |
-| (none) | `autofit configure --show`, `autofit configure --tabpfn-url URL [--check-only] [--tabpfn-key-stdin]`, `autofit configure --tabpfn-api` |
+| (none) | `autofit configure --show`, `autofit configure --tabpfn-url URL [--check-only] [--tabpfn-key-stdin] [--aws-profile NAME]`, `autofit configure --tabpfn-api` |
 | `list_sessions` | `autofit sessions [--data data.csv] [--archived]` |
 | `name_session` | `autofit name -s ID "first try"` |
 | `archive_session` | `autofit archive -s ID [--undo]` |
