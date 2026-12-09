@@ -600,7 +600,10 @@ def test_login__a_tabpfn_server_set__nothing_to_sign_in_to(
     signed = login.login(open_browser=False, say=lambda _: pytest.fail("asked"))
 
     assert started == signed
-    assert started["already"] is True and started["server"] == "http://gpu-box:8080"
+    assert (
+        started["already"] is True
+        and started["server"] == "http://gpu-box:8080/predict"
+    )
     assert "nothing to sign in to" in started["text"]
     assert "Unset AUTOFIT_TABPFN_URL" in started["text"]
     assert not token_file.exists()

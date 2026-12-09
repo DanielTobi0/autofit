@@ -117,7 +117,9 @@ def test__fit__on_a_tabpfn_server__no_token_kept_for_the_session(
         # Every TabPFN call of the session went to the server.
         assert server.requests
         assert {r["model_version"] for r in server.requests} == {"v4"}
-        assert read_meta(harness.host.session_dir)["tabpfn"] == {"url": server.url}
+        assert read_meta(harness.host.session_dir)["tabpfn"] == {
+            "url": server.url + "/predict"
+        }
 
         # The setting changes; the session keeps the server it started with.
         monkeypatch.setenv(settings.URL_VARIABLE, "api")
@@ -125,7 +127,7 @@ def test__fit__on_a_tabpfn_server__no_token_kept_for_the_session(
         harness.wait_for(
             lambda e: e["type"] == "fit.result" and e["round"] == 2, timeout=120
         )
-        assert harness.host.tabpfn == {"url": server.url}
+        assert harness.host.tabpfn == {"url": server.url + "/predict"}
         url = server.url
 
     # The server is gone: the next round is refused before it starts.

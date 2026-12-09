@@ -39,6 +39,14 @@ os.environ["AUTOFIT_LOGIN_TOKEN_FILE"] = str(_REFUSE / "no_login_token")
 # it sets a TabPFN server itself.
 os.environ["AUTOFIT_CONFIG_FILE"] = str(_REFUSE / "no_config.json")
 os.environ.pop("AUTOFIT_TABPFN_URL", None)
+os.environ.pop("AUTOFIT_TABPFN_KEY", None)
+os.environ.pop("AUTOFIT_TABPFN_CONCURRENCY", None)
+# Nor the user's AWS sign-in: a SageMaker test fakes the runtime client.
+for _key in [k for k in os.environ if k.startswith("AWS_")]:
+    os.environ.pop(_key)
+os.environ["AWS_CONFIG_FILE"] = str(_REFUSE / "no_aws_config")
+os.environ["AWS_SHARED_CREDENTIALS_FILE"] = str(_REFUSE / "no_aws_credentials")
+os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
 # `autofit doctor` runs as from a shell unless a test says it is the plugin's.
 os.environ.pop("AUTOFIT_VIA_PLUGIN", None)
 # Nor the user's own sessions: a test that names no session root gets an empty
@@ -58,3 +66,7 @@ def _tabpfn_pin_undone(monkeypatch: pytest.MonkeyPatch) -> None:
     after the test: a later test in the worker starts on the API.
     """
     monkeypatch.setenv("AUTOFIT_TABPFN_URL", "")
+    # Nor what a test prediction said of an endpoint in an earlier test.
+    import autofit.core.models as models
+
+    monkeypatch.setattr(models, "_probe_verdict", None)

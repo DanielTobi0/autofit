@@ -5,7 +5,12 @@ It answers `/health` as a TabPFN container does (`build.models`), and each
 right shape: for a classifier the training labels' prior (or its most frequent
 label), for a regressor their mean, unless the test sets `prediction`. Every
 predict request is kept, its JSON part parsed (`requests`), so a test can check
-what the client sent.
+what the client sent. With a `key`, it answers as Azure does: 403 without a
+key, 401 with another.
+
+`FakeSageMakerRuntime` stands in for boto3's `sagemaker-runtime` client: it
+sends each `invoke_endpoint` to the fake server, as SageMaker sends it to the
+container, and raises a container's error as SageMaker does (`ModelError`).
 """
 
 from __future__ import annotations
@@ -15,6 +20,8 @@ import email.policy
 import io
 import json
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -44,6 +51,8 @@ class FakeServer:
     prediction: object = None
     requests: list[dict] = field(default_factory=list)
     headers: list[dict[str, str]] = field(default_factory=list)
+    # The key it takes (as a Bearer token); None: no key.
+    key: str | None = None
 
 
 def _parts(content_type: str, body: bytes) -> dict[str, bytes]:
@@ -85,7 +94,25 @@ def _handler(server: FakeServer) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(data)
 
+        def _refused(self) -> bool:
+            """Whether the key is missing or wrong: answered as Azure does."""
+            if server.key is None:
+                return False
+            sent = self.headers.get("Authorization")
+            if sent == f"Bearer {server.key}":
+                return False
+            status = 403 if sent is None else 401
+            data = b"key_auth_bad_header_forbidden" if sent is None else b"denied"
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return True
+
         def do_GET(self) -> None:
+            if self._refused():
+                return
             if self.path != "/health":
                 self._send(404, {"message": "not found"})
                 return
@@ -103,6 +130,8 @@ def _handler(server: FakeServer) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if self._refused():
+                return
             content_type = self.headers.get("Content-Type", "")
             if content_type.startswith("multipart/"):
                 parts = _parts(content_type, body)
@@ -148,3 +177,34 @@ def fake_tabpfn_server(models: list[str] | None = None) -> Iterator[FakeServer]:
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+class FakeSageMakerRuntime:
+    """boto3's `sagemaker-runtime` client for an endpoint that runs `server`."""
+
+    def __init__(self, server: FakeServer, region: str) -> None:
+        self.server = server
+        self.meta = type("Meta", (), {"region_name": region})()
+        self.endpoints: list[str] = []
+
+    def invoke_endpoint(self, *, EndpointName: str, Body: bytes, **_: object) -> dict:
+        from botocore.exceptions import ClientError
+
+        self.endpoints.append(EndpointName)
+        request = urllib.request.Request(
+            f"{self.server.url}/invocations",
+            data=Body,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return {"Body": io.BytesIO(response.read())}
+        except urllib.error.HTTPError as e:
+            raise ClientError(
+                {
+                    "Error": {"Code": "ModelError", "Message": "the model failed"},
+                    "OriginalStatusCode": e.code,
+                    "OriginalMessage": e.read().decode(),
+                },
+                "InvokeEndpoint",
+            ) from None

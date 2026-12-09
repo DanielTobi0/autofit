@@ -2065,6 +2065,42 @@ def test__tabpfn_refuses_an_experiment__pauses__a_later_round_runs_again(
     assert finished["finished"] and finished["stop_reason"] == "budget"
 
 
+def test__the_endpoint_breaks__the_session_pauses_for_the_user_to_fix_it(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    root = tmp_path / "sessions"
+    csv = churn_csv(tmp_path / "churn.csv")
+    with mock.patch.dict(
+        os.environ,
+        {
+            **env,
+            "FAKE_TABPFN_REFUSE_AFTER": f"4,{tmp_path / 'predictions'}",
+            "FAKE_TABPFN_BROKEN": "1",
+            "FAKE_TABPFN_DELAY": "1",
+        },
+    ):
+        started = control.start(
+            csv,
+            target="churn",
+            config={**CONFIG, "max_iterations": 8, "use_portfolio": True},
+            session_root=root,
+        )
+    sid = started["session_id"]
+    _wait(sid, root)
+    _until(lambda: control.status(sid, session_root=root)["phase"] == "agent")
+    held = control.status(sid, session_root=root, all_experiments=True)
+    control.stop(sid, session_root=root)
+    _fitted(sid, root)
+
+    assert held["control"]["paused"]
+    assert held["control"]["limit"] == {
+        "kind": "endpoint",
+        "reason": "the TabPFN server at http://gpu-box:8080/predict fails every "
+        "request, a test prediction of a few rows too",
+    }
+    assert [e["name"] for e in held["experiments"]][0] == "baseline"
+
+
 @pytest.mark.parametrize(
     ("event", "said"),
     [
@@ -2202,15 +2238,17 @@ def test__check_setup__tabpfn_server__its_check_in_place_of_the_token(
     assert [c["name"] for c in ready["checks"]][0] == "tabpfn_server"
     assert "tabpfn_token" not in [c["name"] for c in ready["checks"]]
     assert row["ok"] and row["detail"] == (
-        f"TabPFN: your TabPFN server at {server.url} (set with /af configure), "
+        f"TabPFN: your TabPFN server at {server.url}/predict (set with /af "
+        "configure), "
         "TabPFN-4 available (v3.5, v4), 2 GPUs"
     )
-    assert ready["tabpfn_server"] == server.url
+    assert ready["tabpfn_server"] == server.url + "/predict"
     assert ready["tabpfn_tokens_left"] is None  # a server counts no tokens
     failing = old["checks"][0]
     assert not failing["ok"] and "has no TabPFN-4" in failing["detail"]
     assert failing["fix"] == (
-        f"Start the TabPFN server at {server.url}, or change it with /af configure."
+        f"Start the TabPFN server at {server.url}/predict, or check its key (/af "
+        "configure, or AUTOFIT_TABPFN_KEY), or change it with /af configure."
     )
 
 

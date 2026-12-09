@@ -1902,11 +1902,23 @@ def _check_tabpfn_server(
     url = str(in_use.url)
     server = settings.check_server(url)
     lead = f"TabPFN: {settings.describe(in_use, plugin=plugin)}"
-    fix = (
-        f"Start the TabPFN server at {url}, or change it with {where}."
+    change = (
+        f"change it with {where}"
         if in_use.source == "file"
-        else f"Start the TabPFN server at {url}, or change {settings.URL_VARIABLE}."
+        else f"change {settings.URL_VARIABLE}"
     )
+    if in_use.kind == settings.SAGEMAKER:
+        region, name = in_use.sagemaker
+        fix = (
+            f"Sign in to AWS (AWS_PROFILE, `aws sso login`) with access to the "
+            f"SageMaker endpoint {name} in {region} and check it is InService, or "
+            f"{change}."
+        )
+    else:
+        fix = (
+            f"Start the TabPFN server at {url}, or check its key ({where}, or "
+            f"{settings.KEY_VARIABLE}), or {change}."
+        )
     check(
         "tabpfn_server",
         server.ok,

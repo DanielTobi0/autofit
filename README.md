@@ -79,22 +79,41 @@ without a restart. With an API key from
 [platform.priorlabs.ai](https://platform.priorlabs.ai/account/api-keys) instead,
 set `TABPFN_TOKEN` in the shell you start Claude Code from.
 
-### Your own TabPFN server (on-prem)
+### Your own TabPFN endpoint (on-prem, Azure, SageMaker)
 
-If your organization runs TabPFN in its own container instead of using the
-TabPFN API, type this instead of `/af login`:
+If your organization runs TabPFN-4 itself instead of using the TabPFN API, type
+this instead of `/af login`:
 
 ```text
 /af configure
 ```
 
-Pick "Your own TabPFN server", enter its URL (for example
-`http://gpu-box:8080`) and press Enter: Autofit checks that the server answers
-and has TabPFN-4, and saves it only then. The server has no sign-in, and Autofit
-then never calls the TabPFN API. Outside Claude Code, `autofit configure` asks
-the same in the terminal; `autofit configure --tabpfn-url URL` sets it without
-asking, and `AUTOFIT_TABPFN_URL` sets it for one shell, for CI. New sessions use
-the change; a running session keeps the TabPFN it started with.
+Pick "Your own TabPFN endpoint", enter its address and press Enter: Autofit
+checks that it answers with TabPFN-4, and saves it only then. It then never
+calls the TabPFN API. The address is one of:
+
+| Where TabPFN runs | Address | Sign-in |
+| --- | --- | --- |
+| Your own container | `http://gpu-box:8080` (`/predict` unless you give another path) | none |
+| Azure AI Foundry or Azure ML | the endpoint's scoring URL, such as `https://<name>.<region>.inference.ml.azure.com/predict` | the endpoint's key, in the card's Key field |
+| AWS SageMaker | `sagemaker://<region>/<endpoint-name>` | your AWS credentials (`AWS_PROFILE`, `aws sso login`) |
+
+The key is saved in `~/.autofit/tabpfn_key`, readable by you alone, and is only
+sent to the host it was saved for. Outside Claude Code, `autofit configure` asks
+the same in the terminal, the key without echo; `autofit configure --tabpfn-url
+URL [--tabpfn-key-stdin]` sets it without asking, reading the key from standard
+input; `AUTOFIT_TABPFN_URL` and `AUTOFIT_TABPFN_KEY` set both for one shell, for
+CI. New sessions use the change; a running session keeps the TabPFN it started
+with.
+
+Autofit does not create, scale or delete endpoints. Some limits to know:
+
+- SageMaker ends a real-time request after 60 seconds and takes at most 6 MB,
+  which caps the table size per request. Autofit sends one request at a time to
+  a SageMaker endpoint and three to an Azure one; set
+  `AUTOFIT_TABPFN_CONCURRENCY` for a larger deployment.
+- An endpoint that fails every request (a test prediction of a few rows too)
+  pauses the session: restart or redeploy it, then resume.
 
 Then run:
 

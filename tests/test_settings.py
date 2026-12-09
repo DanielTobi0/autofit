@@ -25,15 +25,26 @@ def config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.mark.parametrize(
     ("text", "url"),
     [
-        ("gpu-box:8080", "http://gpu-box:8080"),
-        ("http://gpu-box:8080/", "http://gpu-box:8080"),
-        ("http://gpu-box:8080/predict", "http://gpu-box:8080"),
-        ("  https://GPU-box/health/ ", "https://gpu-box"),
-        ("https://ml.corp/tabpfn/predict", "https://ml.corp/tabpfn"),
-        ("http://[::1]:8080", "http://[::1]:8080"),
+        ("gpu-box:8080", "http://gpu-box:8080/predict"),
+        ("http://gpu-box:8080/", "http://gpu-box:8080/predict"),
+        ("http://gpu-box:8080/predict", "http://gpu-box:8080/predict"),
+        ("  https://GPU-box/health/ ", "https://gpu-box/predict"),
+        ("https://ml.corp/tabpfn/score", "https://ml.corp/tabpfn/score"),
+        ("http://box/ping", "http://box/invocations"),
+        ("http://[::1]:8080", "http://[::1]:8080/predict"),
+        (
+            "https://ep.eastus.inference.ml.azure.com/predict",
+            "https://ep.eastus.inference.ml.azure.com/predict",
+        ),
+        (
+            " SageMaker://us-east-1/tabpfn-4-smoke/ ",
+            "sagemaker://us-east-1/tabpfn-4-smoke",
+        ),
     ],
 )
-def test_normalize_url__what_autofit_adds_itself_comes_off(text: str, url: str) -> None:
+def test_normalize_url__the_scoring_path_kept__predict_by_default(
+    text: str, url: str
+) -> None:
     assert settings.normalize_url(text) == url
 
 
@@ -46,6 +57,9 @@ def test_normalize_url__what_autofit_adds_itself_comes_off(text: str, url: str) 
         "http://gpu-box:port",
         "http://gpu-box/?a=1",
         "http://user:pw@gpu-box",
+        "sagemaker://us-east-1",
+        "sagemaker://not a region/ep",
+        "sagemaker://us-east-1/bad_name",
     ],
 )
 def test_normalize_url__not_a_server_url__refused(text: str) -> None:
@@ -59,12 +73,12 @@ def test_tabpfn__the_variable_then_the_file_then_the_api(
     assert settings.tabpfn() == settings.TabPFN(None, "default")
 
     saved = settings.save_tabpfn_url("gpu-box:8080/")
-    assert settings.tabpfn() == settings.TabPFN("http://gpu-box:8080", "file")
+    assert settings.tabpfn() == settings.TabPFN("http://gpu-box:8080/predict", "file")
     assert saved == config_file
     assert stat.S_IMODE(config_file.stat().st_mode) == 0o600
 
     monkeypatch.setenv(settings.URL_VARIABLE, "other:9000")
-    assert settings.tabpfn() == settings.TabPFN("http://other:9000", "variable")
+    assert settings.tabpfn() == settings.TabPFN("http://other:9000/predict", "variable")
     monkeypatch.setenv(settings.URL_VARIABLE, "api")
     assert settings.tabpfn() == settings.TabPFN(None, "variable")
 
@@ -113,7 +127,8 @@ def test_check_server__not_http_on_the_port__refused_not_raised() -> None:
         check = settings.check_server(f"http://127.0.0.1:{port}")
     thread.join(timeout=5)
     assert not check.ok
-    assert check.detail.startswith(f"http://127.0.0.1:{port} does not answer HTTP")
+    assert check.detail.startswith(f"no answer from http://127.0.0.1:{port}/predict")
+    assert "does not answer HTTP" in check.detail
 
 
 @pytest.mark.parametrize(
@@ -127,35 +142,18 @@ def test_check_server__not_http_on_the_port__refused_not_raised() -> None:
 def test_check_server__health_that_names_no_list_of_models__refused(
     health: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class Response:
-        def __enter__(self) -> Response:
-            return self
-
-        def __exit__(self, *_: object) -> None:
-            pass
-
-        def read(self, _: int) -> bytes:
-            return json.dumps(health).encode()
-
-    monkeypatch.setattr(settings._OPENER, "open", lambda *a, **k: Response())
+    answers = {"health": json.dumps(health).encode(), "predict": b"<html>"}
+    monkeypatch.setattr(settings._OPENER, "open", _answering(answers))
     check = settings.check_server("http://gpu-box:8080")
-    assert not check.ok and "does not look like a TabPFN server" in check.detail
+    # Not a container's health: a test prediction tells, and fails.
+    assert not check.ok and "test prediction" in check.detail
 
 
 def test_check_server__devices_not_a_list__ignored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class Response:
-        def __enter__(self) -> Response:
-            return self
-
-        def __exit__(self, *_: object) -> None:
-            pass
-
-        def read(self, _: int) -> bytes:
-            return json.dumps({"build": {"models": ["v4"], "devices": 2}}).encode()
-
-    monkeypatch.setattr(settings._OPENER, "open", lambda *a, **k: Response())
+    health = json.dumps({"build": {"models": ["v4"], "devices": 2}}).encode()
+    monkeypatch.setattr(settings._OPENER, "open", _answering({"health": health}))
     check = settings.check_server("http://gpu-box:8080")
     assert check.ok and check.devices == []
 
@@ -183,7 +181,7 @@ def test_check_server__no_tabpfn_4__refused_with_what_it_has() -> None:
     assert not check.ok
     assert (
         check.detail
-        == f"{server.url} has no TabPFN-4 (it has v3.5): Autofit needs TabPFN-4"
+        == f"{server.url}/predict has no TabPFN-4 (it has v3.5): Autofit needs TabPFN-4"
     )
 
 
@@ -194,13 +192,13 @@ def test_check_server__an_error_or_no_answer__refused_with_why() -> None:
         url = server.url
     gone = settings.check_server(url)
     assert not failing.ok and failing.detail == f"{url}/health answered HTTP 503"
-    assert not gone.ok and gone.detail.startswith(f"no answer from {url}: ")
+    assert not gone.ok and gone.detail.startswith(f"no answer from {url}/predict: ")
 
 
 def test_configure__check_only__checks_and_saves_nothing(config_file: Path) -> None:
     with fake_tabpfn_server() as server:
         out = configure.use_server(server.url + "/predict", save=False)
-    assert out["url"] == server.url and out["saved"] is False
+    assert out["url"] == server.url + "/predict" and out["saved"] is False
     assert out["check"]["ok"] and out["check"]["models"] == ["v3.5", "v4"]
     assert not config_file.exists()
 
@@ -217,7 +215,7 @@ def test_configure__a_server_that_fails_its_check__not_saved(config_file: Path) 
 def test_configure__no_check__saved_while_the_server_is_down(config_file: Path) -> None:
     out = configure.use_server("127.0.0.1:9", check=False)
     assert out["saved"] and "Not checked." in out["text"]
-    assert settings.tabpfn().url == "http://127.0.0.1:9"
+    assert settings.tabpfn().url == "http://127.0.0.1:9/predict"
 
 
 def test_configure__the_api__saved_and_a_sign_in_asked_for_without_one(
@@ -245,6 +243,29 @@ def test_configure__the_variable_comes_first__said_when_saving(
     assert "AUTOFIT_TABPFN_URL is set in this shell and comes first" in out["text"]
 
 
+def _answering(bodies: dict[str, bytes]) -> Callable[..., object]:
+    """`_OPENER.open` that answers by the request's last path part, 404 else."""
+    import io
+    import urllib.error
+
+    class Response(io.BytesIO):
+        status = 200
+
+    def open_(request: object, **_: object) -> Response:
+        last = request.full_url.rsplit("/", 1)[-1]  # type: ignore[attr-defined]
+        if last not in bodies:
+            raise urllib.error.HTTPError(
+                request.full_url,  # type: ignore[attr-defined]
+                404,
+                "Not Found",
+                {},  # type: ignore[arg-type]
+                io.BytesIO(b""),
+            )
+        return Response(bodies[last])
+
+    return open_
+
+
 def _script(*answers: str) -> Callable[[str], str]:
     """`read` for `configure.ask`: the answers in turn, then the end of input."""
     queue = list(answers)
@@ -263,10 +284,12 @@ def test_ask__own_server__asks_again_until_it_answers_then_saves(
     said: list[str] = []
     with fake_tabpfn_server() as server:
         out = configure.ask(
-            read=_script("2", "127.0.0.1:9", server.url), say=said.append
+            read=_script("2", "127.0.0.1:9", server.url),
+            say=said.append,
+            read_secret=_script("", ""),
         )
-    assert out["saved"] and out["url"] == server.url
-    assert settings.tabpfn().url == server.url
+    assert out["saved"] and out["url"] == server.url + "/predict"
+    assert settings.tabpfn().url == server.url + "/predict"
     assert any(line.startswith("✗ no answer from http://127.0.0.1:9") for line in said)
 
 
@@ -301,7 +324,7 @@ def test__main__configure_json__the_card_and_claude_read_it(
         shown = json.loads(capsys.readouterr().out)
     assert saved["saved"] and saved["check"]["detail"].startswith("TabPFN-4 available")
     assert shown["tabpfn"] == "server" and shown["source"] == "file"
-    assert shown["url"] == server.url
+    assert shown["url"] == server.url + "/predict"
 
 
 def test__main__configure_a_failed_check__exit_1_and_the_reason(
@@ -322,3 +345,152 @@ def test__main__configure_without_a_flag_or_a_terminal__says_which_flag(
     assert main(["configure", "--json"]) == 1
     assert "--tabpfn-url" in json.loads(capsys.readouterr().out)["error"]
     assert main(["configure", "--check-only", "--json"]) == 1
+
+
+def test_check_server__a_key_needed__missing_refused_and_the_right_one_ok() -> None:
+    with fake_tabpfn_server() as server:
+        server.key = "k1"
+        missing = settings.check_server(server.url, use_saved_key=False)
+        wrong = settings.check_server(server.url, key="k2")
+        right = settings.check_server(server.url, key="k1")
+    assert not missing.ok and "needs a key (HTTP 403)" in missing.detail
+    assert not wrong.ok and "refused the key (HTTP 401)" in wrong.detail
+    assert right.ok and right.models == ["v3.5", "v4"]
+
+
+def test_check_server__no_health_route__a_test_prediction_tells(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = json.dumps({"prediction": [[0.5, 0.5], [0.5, 0.5]]}).encode()
+    monkeypatch.setattr(settings._OPENER, "open", _answering({"score": answer}))
+    check = settings.check_server("https://ml.corp/tabpfn/score")
+    assert check.ok and check.detail.startswith("TabPFN-4 answered a test prediction")
+
+
+def test_configure__a_key__checked_with_saved_private_and_shown(
+    config_file: Path,
+) -> None:
+    with fake_tabpfn_server() as server:
+        server.key = "k1"
+        out = configure.use_server(server.url, key=" k1 \n")
+        shown = configure.show()
+        # The same host again, no key given: the saved one is used and kept.
+        again = configure.use_server(server.url + "/predict")
+    key_file = settings.key_file()
+    assert out["saved"] and out["key_set"] and "Its key is saved" in out["text"]
+    assert key_file.read_text() == "k1\n"
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    assert "k1" not in config_file.read_text()
+    assert shown["kind"] == "http" and shown["key_set"] is True
+    assert "Its key is saved." in shown["text"]
+    assert again["check"]["ok"] and key_file.exists()
+
+
+def test_configure__another_host__the_saved_key_never_sent_and_removed(
+    config_file: Path,
+) -> None:
+    settings.save_tabpfn_url("http://first-box:8080")
+    settings.save_tabpfn_key("k1")
+    with fake_tabpfn_server() as server:
+        out = configure.use_server(server.url)
+    assert all("Authorization" not in h for h in server.headers)
+    assert not out["key_set"] and "removed" in out["text"]
+    assert not settings.key_file().exists()
+
+
+def test_configure__sagemaker__no_key_taken(config_file: Path) -> None:
+    with pytest.raises(ValueError, match="takes no key"):
+        configure.use_server("sagemaker://us-east-1/ep", key="k1", check=False)
+    out = configure.use_server("sagemaker://us-east-1/ep", check=False)
+    assert out["url"] == "sagemaker://us-east-1/ep"
+    assert "SageMaker endpoint ep in us-east-1" in out["text"]
+    assert configure.show()["kind"] == "sagemaker"
+
+
+def test__main__configure_key_stdin__read_from_standard_input(
+    config_file: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    with fake_tabpfn_server() as server:
+        server.key = "k1"
+        monkeypatch.setattr("sys.stdin", io.StringIO("k1\n"))
+        code = main(
+            ["configure", "--tabpfn-url", server.url, "--tabpfn-key-stdin", "--json"]
+        )
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["saved"] and out["key_set"]
+    assert "k1" not in json.dumps(out)
+    assert settings.tabpfn_key() == "k1"
+
+
+class _FakeAWS:
+    """boto3's `Session` for an endpoint of `status` whose runtime is `runtime`."""
+
+    def __init__(self, runtime: object, status: str = "InService") -> None:
+        self.runtime, self.status = runtime, status
+
+    def __call__(self, region_name: str) -> _FakeAWS:
+        self.region = region_name
+        return self
+
+    def get_credentials(self) -> object:
+        return object()
+
+    def client(self, service: str, config: object = None) -> object:
+        if service == "sagemaker-runtime":
+            return self.runtime
+        status = self.status
+
+        class SageMaker:
+            def describe_endpoint(self, EndpointName: str) -> dict:
+                return {"EndpointStatus": status, "FailureReason": "no capacity"}
+
+        return SageMaker()
+
+
+def test_check_server__sagemaker__its_status_then_a_test_prediction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boto3
+
+    from tests.fake_tabpfn_server import FakeSageMakerRuntime
+
+    with fake_tabpfn_server() as server:
+        aws = _FakeAWS(FakeSageMakerRuntime(server, "us-east-1"))
+        monkeypatch.setattr(boto3, "Session", aws)
+        ok = settings.check_server("sagemaker://us-east-1/tabpfn-4")
+        aws.status = "Failed"
+        failed = settings.check_server("sagemaker://us-east-1/tabpfn-4")
+    assert ok.ok and ok.detail.startswith("TabPFN-4 answered a test prediction")
+    assert server.requests[0]["model_version"] == "v4"
+    assert not failed.ok
+    assert failed.detail == (
+        "the SageMaker endpoint tabpfn-4 in us-east-1 is Failed: no capacity"
+    )
+
+
+def test_check_server__sagemaker_without_credentials__says_to_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import boto3
+
+    aws = _FakeAWS(None)
+    monkeypatch.setattr(aws, "get_credentials", lambda: None)
+    monkeypatch.setattr(boto3, "Session", aws)
+    check = settings.check_server("sagemaker://us-east-1/tabpfn-4")
+    assert not check.ok and "no AWS credentials" in check.detail
+
+
+def test_check_server__sagemaker_with_an_aws_profile_not_there__refused_not_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_PROFILE", "not-there")
+    check = settings.check_server("sagemaker://us-east-1/tabpfn-4")
+    assert not check.ok
+    assert check.detail.startswith(
+        "AWS cannot sign for the SageMaker endpoint tabpfn-4 in us-east-1: "
+    )
+    assert "not-there" in check.detail

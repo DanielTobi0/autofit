@@ -308,46 +308,62 @@ export const CONFIGURE_ELSEWHERE =
  * `autofit configure --show --json`: which TabPFN Autofit uses and where that was
  * set (`variable`: AUTOFIT_TABPFN_URL, which comes first; `file`: `config_file`,
  * which `autofit configure` and `/af configure` write; `default`: neither, the
- * Prior Labs API). `signed_in`: a Prior Labs API sign-in or token is there.
- * `error`: the setting holds a URL that is not one (then `server`, no `url`).
+ * Prior Labs API). `kind`: `http` (a container, Azure) or `sagemaker` for an
+ * endpoint. `key_set`: an endpoint key is saved or set. `signed_in`: a Prior Labs
+ * API sign-in or token is there. `error`: the setting holds an address that is
+ * not one (then `server`, no `url`).
  */
 export type Configured = {
   tabpfn: 'api' | 'server'
   url: string | null
+  kind: 'api' | 'http' | 'sagemaker' | null
+  key_set: boolean
   source: 'variable' | 'file' | 'default'
   config_file: string
   signed_in: boolean
   error: string | null
   text: string
 }
-/** A server check of `/af configure`: of the field's text `typed`, what it said. */
-type ServerCheck = { typed: string; url: string | null; ok: boolean; detail: string }
+/**
+ * A check of `/af configure`: of the field's text `typed` with the key `key`
+ * (null: the saved one), what it said.
+ */
+type ServerCheck = { typed: string; key: string | null; url: string | null; ok: boolean; detail: string }
 /**
  * `/af configure`'s card: what `--show` said, the choice, the URL field's text, the
- * last check of it, a check or save on its way, and why a save failed.
+ * key field's text and the key entered (held here only, never drawn; null keeps
+ * the saved one), the last check, a check or save on its way, and why a save
+ * failed.
  */
 type Configuring = {
   shown: Configured
   choice: Configured['tabpfn']
   field: string
+  keyField: string
+  key: string | null
   check: ServerCheck | null
   busy: 'checking' | 'saving' | null
   error: string | null
 }
 
+/** Whether the endpoint typed is a SageMaker one, which signs with AWS and takes no key. */
+export function isSageMaker(text: string): boolean {
+  return text.trim().toLowerCase().startsWith('sagemaker://')
+}
+
 /** A check's answer (`autofit configure --tabpfn-url … --check-only --json`) for the text `typed`. */
-export function serverCheckOf(typed: string, run: Run): ServerCheck {
+export function serverCheckOf(typed: string, run: Run, key: string | null = null): ServerCheck {
   try {
     const out = JSON.parse(run.stdout) as { url?: unknown; check?: { ok?: unknown; detail?: unknown } }
     if (run.exitCode === 0 && out.check?.ok === true) {
       const url = typeof out.url === 'string' ? out.url : typed.trim()
       const detail = typeof out.check.detail === 'string' ? out.check.detail : 'TabPFN-4 available'
-      return { typed, url, ok: true, detail: `${url} answers: ${detail}` }
+      return { typed, key, url, ok: true, detail: `${url} answers: ${detail}` }
     }
   } catch {
     // Not JSON: the reason is in what it printed.
   }
-  return { typed, url: null, ok: false, detail: errorOf(run) }
+  return { typed, key, url: null, ok: false, detail: errorOf(run) }
 }
 
 /** What `autofit configure --show --json` printed, or null when it said nothing readable. */
@@ -360,6 +376,8 @@ export function configuredOf(run: Run): Configured | null {
     return {
       tabpfn: out.tabpfn,
       url: typeof out.url === 'string' ? out.url : null,
+      kind: out.kind === 'api' || out.kind === 'http' || out.kind === 'sagemaker' ? out.kind : null,
+      key_set: out.key_set === true,
       source: out.source === 'variable' || out.source === 'file' ? out.source : 'default',
       config_file: typeof out.config_file === 'string' ? out.config_file : '',
       signed_in: out.signed_in === true,
@@ -432,8 +450,11 @@ type Ui = Elements['terminal']
  * outside any hook, so the calls are bound there once.
  */
 type Host = Installer & {
-  /** This install's `autofit`; a run is stopped after `timeoutMs` (a minute unless said). */
-  autofit: (args: string[], timeoutMs?: number) => Promise<Run>
+  /**
+   * This install's `autofit`; a run is stopped after `timeoutMs` (a minute unless
+   * said). `stdin`: written to its standard input, as a key is.
+   */
+  autofit: (args: string[], timeoutMs?: number, stdin?: string) => Promise<Run>
   every: (ms: number, fn: () => void) => Timer
   after: (ms: number, fn: () => void) => void
   redraw: () => void
@@ -494,6 +515,10 @@ type ConfigureActions = {
   edit: (text: string) => void
   /** Enter in the URL field: check the server, without saving. */
   check: (text: string) => void
+  /** The key field changed. */
+  editKey: (text: string) => void
+  /** Enter in the key field: hold the key (the field empties), and check with it. */
+  setKey: (text: string) => void
   save: () => void
   cancel: () => void
 }
@@ -1575,7 +1600,16 @@ export function register(on: On, _options: PluginOptions = {}) {
     if (!shown) {
       return `Could not read which TabPFN Autofit uses: ${errorOf(run)}`
     }
-    configuring = { shown, choice: shown.tabpfn, field: shown.url ?? '', check: null, busy: null, error: null }
+    configuring = {
+      shown,
+      choice: shown.tabpfn,
+      field: shown.url ?? '',
+      keyField: '',
+      key: null,
+      check: null,
+      busy: null,
+      error: null,
+    }
     h.redraw()
     return CONFIGURE_OPEN
   }
@@ -1595,6 +1629,27 @@ export function register(on: On, _options: PluginOptions = {}) {
       }
     },
     check: text => void checkServer(text),
+    editKey: text => {
+      if (configuring && configuring.keyField !== text) {
+        configuring.keyField = text
+        host?.redraw()
+      }
+    },
+    setKey: text => {
+      const c = configuring
+      if (!c || c.busy) {
+        return
+      }
+      // Empty: back to the saved key. The field empties either way: the key is
+      // never drawn again.
+      c.key = text.trim() || null
+      c.keyField = ''
+      if (c.field.trim()) {
+        void checkServer(c.field)
+      } else {
+        host?.redraw()
+      }
+    },
     save: () => void saveConfiguration(),
     cancel: () => {
       // A save on its way writes the file anyway: the card waits for it to say so.
@@ -1605,7 +1660,10 @@ export function register(on: On, _options: PluginOptions = {}) {
     },
   }
 
-  /** Enter in the URL field: `autofit configure --tabpfn-url <text> --check-only`, nothing saved. */
+  /**
+   * Enter in the URL field: `autofit configure --tabpfn-url <text> --check-only`,
+   * with the key entered on its standard input; nothing saved.
+   */
   async function checkServer(text: string): Promise<void> {
     const h = host
     const c = configuring
@@ -1615,19 +1673,29 @@ export function register(on: On, _options: PluginOptions = {}) {
     c.field = text
     c.error = null
     if (!text.trim()) {
-      c.check = { typed: text, url: null, ok: false, detail: 'type the URL of your TabPFN server, such as http://gpu-box:8080' }
+      c.check = {
+        typed: text,
+        key: c.key,
+        url: null,
+        ok: false,
+        detail: 'type the address of your TabPFN endpoint, such as http://gpu-box:8080 or sagemaker://us-east-1/my-endpoint',
+      }
       h.redraw()
       return
     }
     c.busy = 'checking'
     c.check = null
     h.redraw()
-    const run = await h.autofit(['configure', '--tabpfn-url', text.trim(), '--check-only', '--json']).catch(failedRun)
+    const key = isSageMaker(text) ? null : c.key
+    // A test prediction may take a while on a GPU that is just waking up.
+    const run = await h
+      .autofit(['configure', '--tabpfn-url', text.trim(), '--check-only', ...keyArgs(key), '--json'], 150_000, key ?? undefined)
+      .catch(failedRun)
     if (configuring !== c) {
       return // closed meanwhile
     }
     c.busy = null
-    c.check = serverCheckOf(text, run)
+    c.check = serverCheckOf(text, run, key)
     h.redraw()
   }
 
@@ -1647,8 +1715,11 @@ export function register(on: On, _options: PluginOptions = {}) {
     c.busy = 'saving'
     c.error = null
     h.redraw()
-    const args = server ? ['configure', '--tabpfn-url', c.field.trim(), '--json'] : ['configure', '--tabpfn-api', '--json']
-    const run = await h.autofit(args).catch(failedRun)
+    const key = server && !isSageMaker(c.field) ? c.key : null
+    const args = server
+      ? ['configure', '--tabpfn-url', c.field.trim(), ...keyArgs(key), '--json']
+      : ['configure', '--tabpfn-api', '--json']
+    const run = await h.autofit(args, 150_000, key ?? undefined).catch(failedRun)
     if (configuring !== c) {
       return
     }
@@ -1676,7 +1747,8 @@ export function register(on: On, _options: PluginOptions = {}) {
     }
     signIn.waiting = false
     // Said for a moment, then the doctor's run has the line.
-    pin(server ? `TabPFN: your server at ${typeof out.url === 'string' ? out.url : c.field.trim()}` : 'TabPFN: the Prior Labs API')
+    const url = typeof out.url === 'string' ? out.url : c.field.trim()
+    pin(server ? `TabPFN: your ${isSageMaker(url) ? 'SageMaker endpoint' : 'server'} at ${url}` : 'TabPFN: the Prior Labs API')
     Object.assign(selfCheck, { done: false, tries: 0, nextMs: nowMs + SIGNED_IN_SHOWN_MS })
   }
 
@@ -2099,7 +2171,8 @@ export function register(on: On, _options: PluginOptions = {}) {
       .catch(() => ({}) as Record<string, string>)
     const bound: Host = {
       ...installerOf($),
-      autofit: (args, timeoutMs = 60_000) => $.process.run(['sh', '-c', AUTOFIT_SCRIPT, 'autofit', ...args], { timeoutMs, env }),
+      autofit: (args, timeoutMs = 60_000, stdin) =>
+        $.process.run(['sh', '-c', AUTOFIT_SCRIPT, 'autofit', ...args], { timeoutMs, env, ...(stdin === undefined ? {} : { stdin }) }),
       every: (ms, fn) => $.clock.every(ms, fn),
       after: (ms, fn) => {
         $.clock.after(ms, fn)
@@ -3214,7 +3287,17 @@ function canSave(c: Configuring): boolean {
   if (c.busy) {
     return false
   }
-  return c.choice === 'api' || (c.check?.ok === true && c.check.typed === c.field)
+  return c.choice === 'api' || (c.check?.ok === true && checkCounts(c, c.check))
+}
+
+/** Whether a check was of the address and key the card holds now. */
+function checkCounts(c: Configuring, check: ServerCheck): boolean {
+  return check.typed === c.field && check.key === (isSageMaker(c.field) ? null : c.key)
+}
+
+/** The flag that sends a key on standard input: none to keep the saved one. */
+function keyArgs(key: string | null): string[] {
+  return key === null ? [] : ['--tabpfn-key-stdin']
 }
 
 /**
@@ -3236,7 +3319,14 @@ function configureCard(ui: Ui, c: Configuring, width: number, act: ConfigureActi
         Text({ dimColor: true, wrap: 'truncate-end', children: `   ${aside}` }),
       ],
     })
-  const check = c.check && c.check.typed === c.field ? c.check : null
+  const check = c.check && checkCounts(c, c.check) ? c.check : null
+  const keyed = server && !isSageMaker(c.field)
+  const keyHint =
+    c.key !== null
+      ? 'key entered (not shown); Enter on an empty field goes back to the saved one'
+      : c.shown.key_set
+        ? 'the saved key is used; type a new one and Enter to replace it'
+        : 'if the endpoint takes one (Azure), then Enter'
   const signIn = c.shown.signed_in ? 'signed in' : 'you sign in after saving'
   return Box({
     flexDirection: 'column',
@@ -3255,17 +3345,32 @@ function configureCard(ui: Ui, c: Configuring, width: number, act: ConfigureActi
       }),
       Text({ children: 'Which TabPFN should Autofit use?' }),
       option('api', '1', 'Prior Labs TabPFN API', signIn),
-      option('server', '2', 'Your own TabPFN server', 'on-prem container, no sign-in'),
+      option('server', '2', 'Your own TabPFN endpoint', 'container, Azure or SageMaker; no sign-in'),
       server
         ? Input({
             key: 'tabpfn-url',
-            label: 'Server URL',
-            placeholder: 'such as http://gpu-box:8080, then Enter to check',
+            label: 'Endpoint',
+            placeholder: 'http://gpu-box:8080, an Azure URL or sagemaker://<region>/<name>; Enter checks',
             value: c.field,
             submitLabel: 'check',
             onInput: value => act.edit(value),
             onSubmit: value => act.check(value),
           })
+        : null,
+      keyed
+        ? Input({
+            key: 'tabpfn-key',
+            label: 'Key',
+            placeholder: keyHint,
+            value: c.keyField,
+            submitLabel: 'use',
+            onInput: value => act.editKey(value),
+            onSubmit: value => act.setKey(value),
+          })
+        : null,
+      keyed && c.key !== null ? Text({ dimColor: true, children: keyHint }) : null,
+      server && isSageMaker(c.field)
+        ? Text({ dimColor: true, wrap: 'wrap', children: 'SageMaker signs with your AWS credentials (AWS_PROFILE): no key.' })
         : null,
       server && c.busy === 'checking' ? Text({ dimColor: true, children: `checking ${c.field.trim()}…` }) : null,
       server && check
@@ -3295,8 +3400,8 @@ function configureCard(ui: Ui, c: Configuring, width: number, act: ConfigureActi
         dimColor: true,
         wrap: 'truncate-end',
         children: server
-          ? '1 API · 2 own server · ctrl+x tab, then type the URL and Enter to check · 3 save · 4 cancel'
-          : '1 API · 2 own server · 3 save · 4 cancel',
+          ? '1 API · 2 own endpoint · ctrl+x tab, then type the address and Enter to check · 3 save · 4 cancel'
+          : '1 API · 2 own endpoint · 3 save · 4 cancel',
       }),
     ]),
   })

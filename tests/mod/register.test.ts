@@ -277,6 +277,8 @@ const SAID: Record<string, string> = {
  */
 function world(on: On, current: () => Status | null, options: Options = {}) {
   const runs: string[][] = []
+  /** What each `autofit` run got on its standard input, by its argv. */
+  const stdins: { argv: string[]; stdin: string | undefined }[] = []
   const registered: string[] = []
   const toasts: string[] = []
   const open = new Set<string>()
@@ -330,6 +332,7 @@ function world(on: On, current: () => Status | null, options: Options = {}) {
     expect(e.init?.env).toEqual(PLUGIN_ENV)
     const argv = ['autofit', ...e.argv.slice(4)]
     runs.push(argv)
+    stdins.push({ argv, stdin: e.init?.stdin })
     const answer = (await options.answer?.(argv)) ?? defaults(argv)
     return { value: { ...answer, isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -459,6 +462,7 @@ function world(on: On, current: () => Status | null, options: Options = {}) {
     release,
     reads: () => runs.filter(r => r[1] === 'status').length,
     ran: (verb: string) => runs.filter(r => r[1] === verb),
+    stdins,
   }
 }
 
@@ -3942,11 +3946,11 @@ describe('/af configure', () => {
     expect(configureRuns(w)).toEqual([['--show']])
     expect(card).toContain('Which TabPFN should Autofit use?')
     expect(card).toContain('Prior Labs TabPFN API')
-    expect(card).toContain('Your own TabPFN server')
+    expect(card).toContain('Your own TabPFN endpoint')
     expect(card).toContain(CONFIG_FILE)
     // The field is drawn, so the server is the choice, holding the saved URL.
     expect(inputOf(await $.ui.render(BAND), 'tabpfn-url')?.props?.value).toBe('http://old-box:8080')
-    expect(focusOrder(await $.ui.render(BAND))).toEqual(['tabpfn-api', 'tabpfn-server', 'tabpfn-url', 'configure-save', 'configure-cancel'])
+    expect(focusOrder(await $.ui.render(BAND))).toEqual(['tabpfn-api', 'tabpfn-server', 'tabpfn-url', 'tabpfn-key', 'configure-save', 'configure-cancel'])
   })
 
   test('a server: Save does nothing before a check passes; Enter checks the URL, then Save saves it and the card closes', async ($, on) => {
@@ -3956,7 +3960,7 @@ describe('/af configure', () => {
     await $.command.run(typed('configure'))
     await $.ui.render(BAND)
     await $.ui.press({ plugin: 'autofit', key: 'tabpfn-server' })
-    expect(textOf(await $.ui.render(BAND))).toContain('Server URL')
+    expect(textOf(await $.ui.render(BAND))).toContain('Endpoint')
 
     await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
     expect(configureRuns(w)).toEqual([['--show']])
@@ -3969,6 +3973,54 @@ describe('/af configure', () => {
     expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080'])
     expect(textOf(await $.ui.render(BAND))).not.toContain('Which TabPFN')
     expect(w.statuses.at(-1)).toBe('TabPFN: your server at http://gpu-box:8080')
+  })
+
+  test('a key: Enter holds it, never drawn, and sends it on standard input to the check and the save', async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-server' })
+    await $.ui.render(BAND)
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'gpu-box:8080', kind: 'change' })
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-key', text: 'k-secret' })
+
+    const card = textOf(await $.ui.render(BAND))
+    expect(card).not.toContain('k-secret')
+    expect(card).toContain('key entered (not shown)')
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080', '--check-only', '--tabpfn-key-stdin'])
+    expect(w.stdins.at(-1)?.stdin).toBe('k-secret')
+    expect(w.stdins.flatMap(r => r.argv).join(' ')).not.toContain('k-secret')
+
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080', '--tabpfn-key-stdin'])
+    expect(w.stdins.at(-1)?.stdin).toBe('k-secret')
+  })
+
+  test('a SageMaker endpoint: no key field, and no key sent', async ($, on) => {
+    const w = configured(on, () => onApi(), {
+      answer: argv =>
+        argv[1] === 'configure' && argv[3]?.startsWith('sagemaker://')
+          ? ok({ ...CHECKED, url: argv[3], saved: !argv.includes('--check-only') })
+          : undefined,
+    })
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-server' })
+    await $.ui.render(BAND)
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'sagemaker://us-east-1/ep' })
+
+    const card = textOf(await $.ui.render(BAND))
+    expect(card).toContain('SageMaker signs with your AWS credentials')
+    expect(card).not.toContain('Key ')
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'sagemaker://us-east-1/ep', '--check-only'])
+    expect(w.stdins.at(-1)?.stdin).toBeUndefined()
+
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+    expect(w.statuses.at(-1)).toBe('TabPFN: your SageMaker endpoint at sagemaker://us-east-1/ep')
   })
 
   test('a failed check: the reason in the card, and Save stays off; a passing check no longer counts once the URL is changed', async ($, on) => {
@@ -4137,7 +4189,9 @@ describe('/af configure', () => {
   test('configuredOf and serverCheckOf: the CLI answers read, an error kept as the reason', () => {
     expect(configuredOf(ok(onServer()))).toMatchObject({ tabpfn: 'server', url: 'http://old-box:8080', source: 'file' })
     expect(configuredOf({ exitCode: 1, stdout: '{"error": "x"}', stderr: '' })).toBeNull()
-    expect(serverCheckOf('gpu-box:8080', ok(CHECKED))).toEqual({ typed: 'gpu-box:8080', url: 'http://gpu-box:8080', ok: true, detail: 'http://gpu-box:8080 answers: TabPFN-4 available (v3.5, v3.5-fast, v4), 2 GPUs' })
-    expect(serverCheckOf('x', refused('this server has no TabPFN-4 (it has v3.5)'))).toEqual({ typed: 'x', url: null, ok: false, detail: 'this server has no TabPFN-4 (it has v3.5)' })
+    expect(serverCheckOf('gpu-box:8080', ok(CHECKED))).toEqual({ typed: 'gpu-box:8080', key: null, url: 'http://gpu-box:8080', ok: true, detail: 'http://gpu-box:8080 answers: TabPFN-4 available (v3.5, v3.5-fast, v4), 2 GPUs' })
+    expect(serverCheckOf('x', refused('this server has no TabPFN-4 (it has v3.5)'), 'k1')).toEqual({ typed: 'x', key: 'k1', url: null, ok: false, detail: 'this server has no TabPFN-4 (it has v3.5)' })
+    expect(configuredOf(ok({ ...onServer('sagemaker://us-east-1/ep'), kind: 'sagemaker', key_set: false }))).toMatchObject({ kind: 'sagemaker', key_set: false })
+    expect(configuredOf(ok(onApi()))).toMatchObject({ kind: null, key_set: false })
   })
 })

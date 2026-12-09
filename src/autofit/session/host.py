@@ -623,7 +623,10 @@ class Host:
                 self.save_meta()
 
     def _pause_at_limit(self, kind: str, reason: str) -> None:
-        """Pauses the session at a limit of the user's accounts (`claude`, `tabpfn`).
+        """Pauses the session at a limit of the user's accounts or endpoint.
+
+        `kind`: `claude`, `tabpfn` (the API's tokens) or `endpoint` (the user's
+        TabPFN endpoint fails every request).
 
         Nothing more runs or is spent until the user resumes, once the limit has
         reset (an experiment refused again pauses it again), or stops, which
@@ -657,10 +660,12 @@ class Host:
         Asked once per new experiment record while experiments still run, after a
         first one scored: the API's refusal of the last one for the token limit,
         or fewer tokens left than an experiment takes, pauses the fit
-        (`_pause_at_limit`). A refused baseline is the failed baseline's to
-        report, and once the budget is used up the fit ends on it anyway.
+        (`_pause_at_limit`), as does the user's endpoint failing request after
+        request (`EndpointBroken`), which only they can fix. A refused baseline is
+        the failed baseline's to report, and once the budget is used up the fit
+        ends on it anyway.
         """
-        from autofit.core.models import UsageLimitReached
+        from autofit.core.models import EndpointBroken, UsageLimitReached
 
         n = progress.n_done
         with self.lock:
@@ -678,9 +683,16 @@ class Host:
         if n >= budget:
             return  # no experiment comes next
         last = progress.experiments[-1]
-        refused = last.status == "error" and (last.error or "").startswith(
-            f"{UsageLimitReached.__name__}: "
-        )
+        error = (last.error or "") if last.status == "error" else ""
+        if error.startswith(f"{EndpointBroken.__name__}: "):
+            threading.Thread(
+                target=self._pause_at_limit,
+                args=("endpoint", error.split(": ", 1)[-1]),
+                name="tabpfn-endpoint",
+                daemon=True,
+            ).start()
+            return
+        refused = error.startswith(f"{UsageLimitReached.__name__}: ")
         threading.Thread(
             target=self._pause_at_tabpfn_limit,
             args=(last.error if refused else None,),

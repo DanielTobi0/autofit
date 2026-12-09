@@ -345,15 +345,22 @@ def _configure(args: argparse.Namespace) -> dict:
     """`autofit configure`: by its flags, else by asking in a terminal."""
     from autofit import configure
 
-    if (args.check_only or args.no_check) and not args.tabpfn_url:
-        raise ValueError("--check-only and --no-check go with --tabpfn-url")
+    if (args.check_only or args.no_check or args.tabpfn_key_stdin) and not (
+        args.tabpfn_url
+    ):
+        raise ValueError(
+            "--check-only, --no-check and --tabpfn-key-stdin go with --tabpfn-url"
+        )
     if args.check_only and args.no_check:
         raise ValueError("--check-only and --no-check exclude each other")
     if args.show:
         return configure.show()
     if args.tabpfn_url:
+        # Read whole, so a key never shows in the process list or the shell's
+        # history; an empty one removes the key saved.
+        key = sys.stdin.read().strip() if args.tabpfn_key_stdin else None
         return configure.use_server(
-            args.tabpfn_url, check=not args.no_check, save=not args.check_only
+            args.tabpfn_url, key=key, check=not args.no_check, save=not args.check_only
         )
     if args.tabpfn_api:
         return configure.use_api()
@@ -783,8 +790,9 @@ def _parser() -> argparse.ArgumentParser:
     choice.add_argument(
         "--tabpfn-url",
         metavar="URL",
-        help="use your TabPFN server at URL (e.g. http://gpu-box:8080), once its "
-        "/health answers with TabPFN-4",
+        help="use your TabPFN endpoint at URL once it answers with TabPFN-4: a "
+        "container (http://gpu-box:8080, /predict by default), an Azure scoring URL, "
+        "or sagemaker://<region>/<endpoint-name>",
     )
     choice.add_argument(
         "--tabpfn-api",
@@ -800,6 +808,12 @@ def _parser() -> argparse.ArgumentParser:
         "--no-check",
         action="store_true",
         help="with --tabpfn-url: save without asking the server (it may be down)",
+    )
+    configure.add_argument(
+        "--tabpfn-key-stdin",
+        action="store_true",
+        help="with --tabpfn-url: read the endpoint's key (Azure, or a container "
+        "behind one) from standard input; empty removes the saved key",
     )
     start = add("start", "start the Autofit loop on a CSV; returns at once")
     start.add_argument("data", help="a CSV with the target column")
