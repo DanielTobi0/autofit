@@ -1,4 +1,9 @@
-"""Model registry and TabPFN API estimator wrappers used by Autofit."""
+"""Model registry and the TabPFN estimator wrappers used by Autofit.
+
+TabPFN runs either through the Prior Labs TabPFN API (`tabpfn_client`) or on the
+user's own TabPFN server (`tabpfn_client.hosted`), as `autofit.settings` says:
+`get_model()` builds the estimator for the one in use.
+"""
 
 from __future__ import annotations
 
@@ -21,7 +26,10 @@ from numpy.typing import ArrayLike
 from tabpfn_client import TabPFNClassifier, TabPFNRegressor
 from tabpfn_client import options as tabpfn_client_options
 from tabpfn_client.errors import RetryableServerError
+from tabpfn_client.hosted import TabPFNClassifier as ServerTabPFNClassifier
+from tabpfn_client.hosted import TabPFNRegressor as ServerTabPFNRegressor
 
+from autofit import settings
 from autofit.prerequisites import (
     NO_TOKEN,
     TOKEN_NOT_VALID,
@@ -79,6 +87,16 @@ _USAGE_LIMIT_TEXT = re.compile(
 _MAX_RETRIES = 15
 _BACKOFF_BASE_S = 2.0
 _BACKOFF_CAP_S = 300.0
+# A TabPFN server that refuses the connection is down, not busy: a few tries
+# ride out a restart, and the experiment then says so instead of waiting an hour.
+_MAX_SERVER_CONNECT_RETRIES = 3
+# The statuses a TabPFN server answers when it is busy or restarting: it is at its
+# request limit (429, 503 with `Retry-After`), or a proxy in front of it is (502,
+# 504). A 500 is the server failing on this request, which a retry fails again.
+_SERVER_RETRYABLE = frozenset({429, 502, 503, 504})
+# How long one request to a TabPFN server may take: the fit runs within it, and
+# a large table fits for minutes. A request that takes longer is not sent again.
+_SERVER_TIMEOUT_S = 3600.0
 
 _waiting_lock = threading.Lock()
 _waiting = 0
@@ -92,6 +110,10 @@ class Canceled(Exception):
 
 class UsageLimitReached(RuntimeError):
     """The TabPFN API refused a call: the account's token budget is used up."""
+
+
+class ServerError(RuntimeError):
+    """The user's TabPFN server refused a request or did not answer."""
 
 
 def _usage_limit(error: Exception) -> UsageLimitReached | None:
@@ -188,7 +210,11 @@ def _authorize() -> None:
     The client's own lazy `init()` validates the token on first use in every
     thread at once. One failed check (a transient 5xx) discards the
     token process-wide, and every later call in that process answers 401.
+
+    Every call to the TabPFN API passes here, so this is where it is refused
+    while a TabPFN server is set: Autofit then never calls the API.
     """
+    _refuse_api_with_server()
     with _auth_lock:
         if _token_in_use is None:
             _use_token()
@@ -230,7 +256,87 @@ def _use_token() -> None:
     _token_in_use = token
 
 
-def _call_with_retry(fn: Callable[[], T]) -> T:
+def _refuse_api_with_server() -> None:
+    """Raise when a TabPFN server is set: Autofit then never calls the TabPFN API."""
+    in_use = settings.tabpfn()
+    if in_use.server:
+        raise ServerError(
+            f"Autofit uses {settings.describe(in_use)} and does not call the Prior "
+            "Labs TabPFN API while it is set; this model was built on the API. To "
+            f"use it, switch back with {settings.how_to_configure(' --tabpfn-api')}."
+        )
+
+
+def _server_url() -> str:
+    """The URL of the TabPFN server in use (`autofit.settings`).
+
+    Raises:
+        ServerError: When none is set: this model was built on a TabPFN server.
+    """
+    in_use = settings.tabpfn()
+    if not in_use.server:
+        raise ServerError(
+            "this model was built on a TabPFN server, and Autofit is set to use "
+            "the Prior Labs TabPFN API: set the server with "
+            f"{settings.how_to_configure(' --tabpfn-url <URL>')}."
+        )
+    return str(in_use.url)
+
+
+def _server_retryable(error: Exception) -> bool:
+    """Whether a TabPFN server's error is it busy or restarting, worth a retry.
+
+    A status in `_SERVER_RETRYABLE`, or no connection (`_call_with_retry` tries
+    that only a few times). Not a timeout: the request ran the fit, which a retry
+    runs again from the start.
+    """
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in _SERVER_RETRYABLE
+    return isinstance(error, httpx.ConnectError)
+
+
+def _server_error(error: Exception, url: str) -> ServerError | None:
+    """A TabPFN server's refusal or silence as a `ServerError` that says why."""
+    if isinstance(error, httpx.HTTPStatusError):
+        response = error.response
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        reason = (
+            (body.get("message") or body.get("detail"))
+            if isinstance(body, dict)
+            else None
+        )
+        if not isinstance(reason, str) or not reason:
+            reason = response.text.strip()[:500] or response.reason_phrase
+        return ServerError(
+            f"the TabPFN server at {url} answered HTTP {response.status_code}: {reason}"
+        )
+    if isinstance(error, (httpx.NetworkError, httpx.TimeoutException)):
+        return ServerError(f"no answer from the TabPFN server at {url}: {error}")
+    return None
+
+
+def _call_server(fn: Callable[[], T]) -> T:
+    """Run a request to the TabPFN server, as `_call_with_retry` does for the API.
+
+    No token and no sign-in. A busy or restarting server's 429, 502, 503 or 504 is
+    retried with backoff, waiting at least as long as its `Retry-After` asks; a
+    refused connection only a few times; nothing else. What is left is raised as a
+    `ServerError` naming the server and its reason.
+    """
+    url = _server_url()
+    try:
+        return _call_with_retry(fn, server=True)
+    except Exception as e:
+        error = _server_error(e, url)
+        if error is None:
+            raise
+        raise error from e
+
+
+def _call_with_retry(fn: Callable[[], T], *, server: bool = False) -> T:
     """Run an API call, retrying rate limits and transient failures with backoff.
 
     The API limits a moving average of requests, so exponential backoff with
@@ -242,28 +348,38 @@ def _call_with_retry(fn: Callable[[], T]) -> T:
     retry gets through before it resets. Every other error propagates
     unchanged. Once the experiment has ended
     (`cancel_scope`), no further attempt is made and the backoff ends early.
+
+    With `server`, the call goes to the user's TabPFN server (`_call_server`): no
+    token is handed over and no usage limit applies; only `_server_retryable`
+    errors are retried, and a refused connection only a few times.
     """
-    _authorize()
+    if not server:
+        _authorize()
+    target = "TabPFN server" if server else "TabPFN API"
+    retryable = _server_retryable if server else _is_retryable
     cancel = getattr(_scope, "event", None)
     expired = 0
     reauthorized = False
     attempt = 0
     while True:
         if cancel is not None and cancel.is_set():
-            raise Canceled("the experiment ended; this API call is not made")
+            raise Canceled(f"the experiment ended; this {target} call is not made")
         used = _token_in_use
         try:
             return fn()
         except Exception as e:
-            if isinstance(e, RuntimeError) and "[HTTP 401]" in str(e):
+            if server and isinstance(e, httpx.ConnectError):
+                if attempt + 1 >= _MAX_SERVER_CONNECT_RETRIES:
+                    raise
+            elif not server and isinstance(e, RuntimeError) and "[HTTP 401]" in str(e):
                 if not reauthorized and _reauthorize(used):
                     reauthorized = True
                     continue
                 raise RuntimeError(TOKEN_NOT_VALID) from e
-            limit = _usage_limit(e)
+            limit = None if server else _usage_limit(e)
             if limit is not None:
                 raise limit from e
-            if not _is_retryable(e) or attempt == _MAX_RETRIES:
+            if not retryable(e) or attempt == _MAX_RETRIES:
                 raise
             if _EXPIRED_URL.search(str(e)):
                 expired += 1
@@ -274,7 +390,7 @@ def _call_with_retry(fn: Callable[[], T]) -> T:
             asked = _asked_wait_s(e)
             if asked is not None:
                 wait = max(wait, min(asked, _BACKOFF_CAP_S))
-            logger.warning("TabPFN API call failed (%s); retrying in %.1fs", e, wait)
+            logger.warning("%s call failed (%s); retrying in %.1fs", target, e, wait)
             with _backing_off():
                 if cancel is not None:
                     cancel.wait(wait)
@@ -324,12 +440,23 @@ class _CategoricalFeaturesMixin:
         The client builds it from the parameters at fit and again at every
         predict; the server reads the categorical columns from each.
         """
+        return self._with_resolved_indices(super()._get_tabpfn_config)
+
+    def _build_tabpfn_config(self) -> dict:
+        """The TabPFN server client's config, with the indices the last fit resolved.
+
+        `tabpfn_client.hosted` builds it at every predict, which also fits.
+        """
+        return self._with_resolved_indices(super()._build_tabpfn_config)
+
+    def _with_resolved_indices(self, build: Callable[[], T]) -> T:
+        """`build()` with `categorical_features_indices` set to the resolved ones."""
         idx = getattr(self, "categorical_indices_", None)
         if idx is None or self.categorical_features_indices is not None:
-            return super()._get_tabpfn_config()
+            return build()
         self.categorical_features_indices = idx
         try:
-            return super()._get_tabpfn_config()
+            return build()
         finally:
             self.categorical_features_indices = None
 
@@ -398,37 +525,59 @@ class _RowWeightsMixin:
 
 
 class _RetryMixin:
-    """Retry the estimator's fit and predict API calls (see `_call_with_retry`)."""
+    """Retry the estimator's fit and predict calls to TabPFN (`_call`)."""
+
+    # How a call reaches TabPFN: the API, or the user's server (`_ServerMixin`).
+    _call = staticmethod(_call_with_retry)
 
     def fit(self, X: ArrayLike, y: ArrayLike, *args, **kwargs) -> Self:
         base = super()
-        return _call_with_retry(lambda: base.fit(X, y, *args, **kwargs))
+        return self._call(lambda: base.fit(X, y, *args, **kwargs))
 
     def predict(self, X: ArrayLike, *args, **kwargs) -> np.ndarray | list[np.ndarray]:
         base = super()
-        return _call_with_retry(lambda: base.predict(X, *args, **kwargs))
+        return self._call(lambda: base.predict(X, *args, **kwargs))
 
 
-_TABPFN_CLASSIFIER_INIT_PARAMS = tuple(
-    p for p in inspect.signature(TabPFNClassifier.__init__).parameters if p != "self"
-)
-_TABPFN_REGRESSOR_INIT_PARAMS = tuple(
-    p for p in inspect.signature(TabPFNRegressor.__init__).parameters if p != "self"
-)
+class _ServerMixin(_RetryMixin):
+    """Run the estimator on the user's TabPFN server (`tabpfn_client.hosted`).
+
+    The server's URL is read when a request is sent (`autofit.settings`), never
+    kept on the estimator: a saved model holds no address, and predicts on the
+    server set where it runs. `presets` goes into the request's config, which the
+    hosted client does not send itself.
+    """
+
+    _call = staticmethod(_call_server)
+    presets: str | list[str] | None = None
+
+    def __init__(self, *, presets: str | list[str] | None = None, **kwargs):
+        super().__init__(endpoint_url=None, **kwargs)
+        self.presets = presets
+
+    @property
+    def endpoint_url(self) -> str:
+        return _server_url() + settings.PREDICT_PATH
+
+    @endpoint_url.setter
+    def endpoint_url(self, value: object) -> None:
+        """Ignored: `tabpfn_client.hosted` sets it, and the server is read anew."""
+
+    def _build_tabpfn_config(self) -> dict:
+        config = super()._build_tabpfn_config()
+        if self.presets:
+            config["presets"] = self.presets
+        return config
 
 
-# The parameters Autofit adds to the client's estimators.
-_AUTOFIT_PARAMS = [
-    "categorical_features",
-    "sample_weight_column",
-    "label_reliability_column",
-]
+class _AutofitParamsMixin(_RowWeightsMixin, _CategoricalFeaturesMixin):
+    """The parameters Autofit adds to the client's estimators.
 
+    A subclass names all its parameters in `_PARAMS` (`_param_names`): its
+    `__init__` takes the client's as keywords, which sklearn cannot read.
+    """
 
-class _TabPFNClassifier(
-    _RowWeightsMixin, _CategoricalFeaturesMixin, _RetryMixin, TabPFNClassifier
-):
-    """TabPFNClassifier with categorical_features (names) and weight columns."""
+    _PARAMS: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -442,43 +591,33 @@ class _TabPFNClassifier(
         self.categorical_features = categorical_features
         self.sample_weight_column = sample_weight_column
         self.label_reliability_column = label_reliability_column
+
+    @classmethod
+    def _get_param_names(cls) -> list[str]:
+        return list(cls._PARAMS)
+
+
+class _ProbaMixin:
+    """`predict_proba` as `predict`: without the weight columns, through `_call`."""
 
     def predict_proba(self, X: ArrayLike) -> np.ndarray:
         base = super()
         X = self.drop_row_weights(X)
-        return _call_with_retry(lambda: base.predict_proba(X))
-
-    @classmethod
-    def _get_param_names(cls) -> list[str]:
-        return list(_TABPFN_CLASSIFIER_INIT_PARAMS) + _AUTOFIT_PARAMS
+        return self._call(lambda: base.predict_proba(X))
 
 
-class _TabPFNRegressor(
-    _RowWeightsMixin, _CategoricalFeaturesMixin, _RetryMixin, TabPFNRegressor
-):
-    """TabPFNRegressor with categorical_features (names) and weight columns.
+class _OutputTypeMixin:
+    """A regressor's `output_type`: "mean" or "median", or None for the metric's.
 
-    `output_type` ("mean" or "median") is the experiment's own aggregation of the
-    predictive distribution; None leaves it to the metric. `evaluate()` writes
-    the resolved value here before it saves the pipeline
+    It is the experiment's own aggregation of the predictive distribution.
+    `evaluate()` writes the resolved value here before it saves the pipeline
     (`autofit.core.metrics.regression_output_type`), so every later predict
     uses it. It is not sent with the fit.
     """
 
-    def __init__(
-        self,
-        *,
-        categorical_features: list[str] | None = None,
-        output_type: str | None = None,
-        sample_weight_column: str | None = None,
-        label_reliability_column: str | None = None,
-        **kwargs,
-    ):
+    def __init__(self, *, output_type: str | None = None, **kwargs):
         super().__init__(**kwargs)
-        self.categorical_features = categorical_features
         self.output_type = output_type
-        self.sample_weight_column = sample_weight_column
-        self.label_reliability_column = label_reliability_column
 
     def predict(
         self, X: ArrayLike, output_type: str | None = None, **kwargs
@@ -487,14 +626,64 @@ class _TabPFNRegressor(
             X, output_type=output_type or self.output_type or "mean", **kwargs
         )
 
-    @classmethod
-    def _get_param_names(cls) -> list[str]:
-        return list(_TABPFN_REGRESSOR_INIT_PARAMS) + [*_AUTOFIT_PARAMS, "output_type"]
+
+def _param_names(client: type, *added: str) -> tuple[str, ...]:
+    """An estimator's parameters: the client's, then those Autofit adds.
+
+    Not a server's address and credentials, which are read at each request
+    (`_ServerMixin`).
+    """
+    left_out = {"self", "endpoint_url", "api_key", "extra_headers"}
+    own = inspect.signature(client.__init__).parameters
+    return (
+        *(p for p in own if p not in left_out),
+        "categorical_features",
+        "sample_weight_column",
+        "label_reliability_column",
+        *added,
+    )
+
+
+class _TabPFNClassifier(
+    _AutofitParamsMixin, _ProbaMixin, _RetryMixin, TabPFNClassifier
+):
+    """TabPFNClassifier with categorical_features (names) and weight columns."""
+
+    _PARAMS = _param_names(TabPFNClassifier)
+
+
+class _TabPFNRegressor(
+    _OutputTypeMixin, _AutofitParamsMixin, _RetryMixin, TabPFNRegressor
+):
+    """TabPFNRegressor with categorical_features, weight columns and output_type."""
+
+    _PARAMS = _param_names(TabPFNRegressor, "output_type")
+
+
+class _ServerTabPFNClassifier(
+    _AutofitParamsMixin, _ProbaMixin, _ServerMixin, ServerTabPFNClassifier
+):
+    """`_TabPFNClassifier` on the user's TabPFN server, with `presets`."""
+
+    _PARAMS = _param_names(ServerTabPFNClassifier, "presets")
+
+
+class _ServerTabPFNRegressor(
+    _OutputTypeMixin, _AutofitParamsMixin, _ServerMixin, ServerTabPFNRegressor
+):
+    """`_TabPFNRegressor` on the user's TabPFN server, with `presets`."""
+
+    _PARAMS = _param_names(ServerTabPFNRegressor, "presets", "output_type")
 
 
 MODEL_REGISTRY: dict[str, type] = {
     "tabpfn": _TabPFNClassifier,
     "tabpfn-regressor": _TabPFNRegressor,
+}
+# The same models on the user's TabPFN server (`autofit.settings`).
+SERVER_MODEL_REGISTRY: dict[str, type] = {
+    "tabpfn": _ServerTabPFNClassifier,
+    "tabpfn-regressor": _ServerTabPFNRegressor,
 }
 
 
@@ -504,8 +693,8 @@ def model_names() -> list[str]:
 
 
 def allowed_model_classes() -> tuple[type, ...]:
-    """Allowed final-estimator classes."""
-    return tuple(MODEL_REGISTRY.values())
+    """Allowed final-estimator classes: on the TabPFN API or a TabPFN server."""
+    return (*MODEL_REGISTRY.values(), *SERVER_MODEL_REGISTRY.values())
 
 
 def _sample_seed() -> int:
@@ -561,7 +750,14 @@ def _check_fixed_settings(kwargs: dict) -> None:
         )
 
 
-def get_model(name: str, **kwargs) -> _TabPFNClassifier | _TabPFNRegressor:
+def get_model(
+    name: str, **kwargs
+) -> (
+    _TabPFNClassifier
+    | _TabPFNRegressor
+    | _ServerTabPFNClassifier
+    | _ServerTabPFNRegressor
+):
     """Instantiate an allowed model by name with optional hyperparameters.
 
     categorical_features (a list of column names) marks which columns TabPFN
@@ -572,6 +768,9 @@ def get_model(name: str, **kwargs) -> _TabPFNClassifier | _TabPFNRegressor:
     step before the model, that hold each training row's weights
     (`_RowWeightsMixin`).
     n_estimators and FINGERPRINT_FEATURE are fixed: any other value is refused.
+
+    The model runs where `autofit.settings` says: on the TabPFN API, or on the
+    user's TabPFN server, with the same settings.
     """
     if name not in MODEL_REGISTRY:
         raise ValueError(f"Unknown model '{name}'. Available: {model_names()}")
@@ -584,8 +783,17 @@ def get_model(name: str, **kwargs) -> _TabPFNClassifier | _TabPFNRegressor:
     kwargs.setdefault("random_state", _sample_seed())
     kwargs.setdefault("softmax_temperature", 1.0)
     kwargs.setdefault("average_before_softmax", True)
+    _disable_tabpfn_feature_expansion(kwargs)
+    if settings.tabpfn().server:
+        # A server picks its checkpoint by version and refuses `model_path`; no
+        # systems around the model is its form of `paper_version`, and it keeps
+        # its own pretraining limits. Parquet carries missing values exactly.
+        kwargs["model_version"] = settings.SERVER_MODEL
+        kwargs["tabpfn_systems"] = []
+        kwargs["payload_format"] = "parquet"
+        kwargs.setdefault("timeout_s", _SERVER_TIMEOUT_S)
+        return SERVER_MODEL_REGISTRY[name](**kwargs)
     kwargs["model_path"] = MODEL_PATH
     kwargs["paper_version"] = True
     kwargs["ignore_pretraining_limits"] = True
-    _disable_tabpfn_feature_expansion(kwargs)
     return MODEL_REGISTRY[name](**kwargs)

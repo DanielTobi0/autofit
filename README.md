@@ -79,6 +79,23 @@ without a restart. With an API key from
 [platform.priorlabs.ai](https://platform.priorlabs.ai/account/api-keys) instead,
 set `TABPFN_TOKEN` in the shell you start Claude Code from.
 
+### Your own TabPFN server (on-prem)
+
+If your organization runs TabPFN in its own container instead of using the
+TabPFN API, type this instead of `/af login`:
+
+```text
+/af configure
+```
+
+Pick "Your own TabPFN server", enter its URL (for example
+`http://gpu-box:8080`) and press Enter: Autofit checks that the server answers
+and has TabPFN-4, and saves it only then. The server has no sign-in, and Autofit
+then never calls the TabPFN API. Outside Claude Code, `autofit configure` asks
+the same in the terminal; `autofit configure --tabpfn-url URL` sets it without
+asking, and `AUTOFIT_TABPFN_URL` sets it for one shell, for CI. New sessions use
+the change; a running session keeps the TabPFN it started with.
+
 Then run:
 
 ```text

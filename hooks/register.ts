@@ -292,6 +292,84 @@ export const ALREADY_SIGNED_IN = 'already signed in to TabPFN'
 export const SIGNED_IN_SHOWN_MS = 10_000
 /** How `/af login`'s answer starts when the sign-in could not start. */
 const LOGIN_FAILED = 'Could not start the sign-in: '
+/** The line under the prompt when the doctor finds the configured TabPFN server unusable. */
+export const SERVER_UNAVAILABLE = 'TabPFN server unavailable: type /af configure'
+/** The line under the prompt when the TabPFN server setting is not a URL. */
+export const SERVER_SETTING_NOT_VALID = 'TabPFN server setting not valid: type /af configure'
+/** How `autofit doctor`'s `tabpfn_server` detail starts when the setting is not a URL. */
+const SETTING_NOT_VALID = 'TabPFN server setting not valid'
+/** `/af configure`'s answer on the terminal: the card does the rest. */
+export const CONFIGURE_OPEN = 'Pick which TabPFN Autofit uses in the card above the prompt (1 Prior Labs API, 2 your own server).'
+/** `/af configure`'s answer where no card is drawn (the desktop app, an IDE). */
+export const CONFIGURE_ELSEWHERE =
+  'The configure card needs Claude Code in a terminal. Elsewhere, run `autofit configure` in a shell, or tell Claude the URL of your TabPFN server (or that you use the Prior Labs API).'
+
+/**
+ * `autofit configure --show --json`: which TabPFN Autofit uses and where that was
+ * set (`variable`: AUTOFIT_TABPFN_URL, which comes first; `file`: `config_file`,
+ * which `autofit configure` and `/af configure` write; `default`: neither, the
+ * Prior Labs API). `signed_in`: a Prior Labs API sign-in or token is there.
+ * `error`: the setting holds a URL that is not one (then `server`, no `url`).
+ */
+export type Configured = {
+  tabpfn: 'api' | 'server'
+  url: string | null
+  source: 'variable' | 'file' | 'default'
+  config_file: string
+  signed_in: boolean
+  error: string | null
+  text: string
+}
+/** A server check of `/af configure`: of the field's text `typed`, what it said. */
+type ServerCheck = { typed: string; url: string | null; ok: boolean; detail: string }
+/**
+ * `/af configure`'s card: what `--show` said, the choice, the URL field's text, the
+ * last check of it, a check or save on its way, and why a save failed.
+ */
+type Configuring = {
+  shown: Configured
+  choice: Configured['tabpfn']
+  field: string
+  check: ServerCheck | null
+  busy: 'checking' | 'saving' | null
+  error: string | null
+}
+
+/** A check's answer (`autofit configure --tabpfn-url … --check-only --json`) for the text `typed`. */
+export function serverCheckOf(typed: string, run: Run): ServerCheck {
+  try {
+    const out = JSON.parse(run.stdout) as { url?: unknown; check?: { ok?: unknown; detail?: unknown } }
+    if (run.exitCode === 0 && out.check?.ok === true) {
+      const url = typeof out.url === 'string' ? out.url : typed.trim()
+      const detail = typeof out.check.detail === 'string' ? out.check.detail : 'TabPFN-4 available'
+      return { typed, url, ok: true, detail: `${url} answers: ${detail}` }
+    }
+  } catch {
+    // Not JSON: the reason is in what it printed.
+  }
+  return { typed, url: null, ok: false, detail: errorOf(run) }
+}
+
+/** What `autofit configure --show --json` printed, or null when it said nothing readable. */
+export function configuredOf(run: Run): Configured | null {
+  try {
+    const out = JSON.parse(run.stdout) as Partial<Configured>
+    if (run.exitCode !== 0 || (out.tabpfn !== 'api' && out.tabpfn !== 'server')) {
+      return null
+    }
+    return {
+      tabpfn: out.tabpfn,
+      url: typeof out.url === 'string' ? out.url : null,
+      source: out.source === 'variable' || out.source === 'file' ? out.source : 'default',
+      config_file: typeof out.config_file === 'string' ? out.config_file : '',
+      signed_in: out.signed_in === true,
+      error: typeof out.error === 'string' ? out.error : null,
+      text: typeof out.text === 'string' ? out.text : '',
+    }
+  } catch {
+    return null
+  }
+}
 /** The line when the install is there but Claude Code did not take the server back. */
 export const RECONNECT_NOTICE = 'installed: type /mcp, pick plugin:autofit:autofit and Reconnect'
 
@@ -406,6 +484,18 @@ type Actions = {
   tooltips: () => void
   /** Unfold the SETUP block to every line in full, or fold it back to one row each. */
   setup: () => void
+}
+
+/** What a press or the URL field on `/af configure`'s card does. */
+type ConfigureActions = {
+  /** Pick the Prior Labs API or the user's own server. */
+  choose: (choice: Configured['tabpfn']) => void
+  /** The URL field changed: a check of other text no longer counts. */
+  edit: (text: string) => void
+  /** Enter in the URL field: check the server, without saving. */
+  check: (text: string) => void
+  save: () => void
+  cancel: () => void
 }
 
 /** A message of the user to the agent: `sent`, `read` once the agent has it, or `note` for the next round. */
@@ -536,6 +626,7 @@ const VERBS: Record<string, { takes: Takes; usage: string }> = {
   diff: { takes: 'experiment', usage: '/af diff <experiment number or name>' },
   doctor: { takes: 'nothing', usage: '/af doctor' },
   login: { takes: 'nothing', usage: '/af login' },
+  configure: { takes: 'nothing', usage: '/af configure' },
   status: { takes: 'nothing', usage: '/af status' },
   results: { takes: 'nothing', usage: '/af results' },
   recap: { takes: 'nothing', usage: '/af recap' },
@@ -558,7 +649,7 @@ const HINT =
   'edit <what to change> | budget <n> | continue [n] | base <exp> | ' +
   'pin <exp> | exclude <exp> | unpin <exp> | single on|off | steer <text> | diff <exp> | ' +
   'status | results | recap | log | sessions | watch <session> | detach | name <text> | archive <session> | ' +
-  'copy report|model|folder | feedback [what went wrong] | doctor | login'
+  'copy report|model|folder | feedback [what went wrong] | doctor | login | configure'
 
 /** `autofit doctor`'s token details that a sign-in fixes: none yet, or a login token refused. */
 const NO_TOKEN = 'no TabPFN API token'
@@ -603,6 +694,7 @@ type DoctorRow = { mark: 'ok' | 'NO' | 'tip'; topic: string; detail: string; fix
 /** `autofit doctor`'s checks by name, as the one-line notice names them. */
 const CHECK_TOPICS: Record<string, string> = {
   tabpfn_token: 'TabPFN token',
+  tabpfn_server: 'TabPFN server',
   claude: 'Claude Code',
   claude_version: 'Claude Code version',
   claude_login: 'Claude Code login',
@@ -750,6 +842,11 @@ export function doctorNotice(checks: SetupCheck[], layout: Layout | null, withTi
     const expired = checks.some(c => c.name === 'tabpfn_token' && c.detail === SIGN_IN_EXPIRED)
     return expired ? 'TabPFN sign-in expired: type /af login' : 'not signed in to TabPFN: type /af login'
   }
+  // The server Autofit is configured to use does not answer, or has no TabPFN-4.
+  const server = checks.find(c => c.name === 'tabpfn_server' && !c.ok)
+  if (blockers.length === 1 && server) {
+    return server.detail.startsWith(SETTING_NOT_VALID) ? SERVER_SETTING_NOT_VALID : SERVER_UNAVAILABLE
+  }
   if (blockers.length) {
     return `cannot run yet (${blockers.join(', ')}): type /af doctor`
   }
@@ -809,6 +906,13 @@ export function register(on: On, _options: PluginOptions = {}) {
   let attached: string | null = null
   /** This Claude Code conversation's id, for `autofit feedback` to find its transcript. */
   let conversationId: string | null = null
+  /** Where this session draws (`session.start`): the configure card is the terminal's alone. */
+  let drawsIn: string | null = null
+  /**
+   * `/af configure`'s card while it is open: what `--show` said, the choice, the
+   * URL field's text, the last check of it, and a check or save on its way.
+   */
+  let configuring: Configuring | null = null
   /**
    * A /clear (a new conversation) or a resume (one that may have followed a
    * session of its own) moved this process to another conversation: its id and
@@ -933,7 +1037,9 @@ export function register(on: On, _options: PluginOptions = {}) {
     s.running && s.state === 'fitting' && (Boolean(s.control?.approval) || waitingOf(s).length > 0 || deciding !== null)
 
   /** The card shows an experiment to decide, or a decision is on its way. */
-  const cardWaits = (): boolean => status !== null && showsCard(status) && (waitingOf(status).length > 0 || deciding !== null)
+  // While the configure card is open, its buttons take the digits.
+  const cardWaits = (): boolean =>
+    configuring === null && status !== null && showsCard(status) && (waitingOf(status).length > 0 || deciding !== null)
 
   const startingIn = (s: Status): string | null => (starting?.session === s.session_id ? starting.experiment : null)
 
@@ -1456,6 +1562,125 @@ export function register(on: On, _options: PluginOptions = {}) {
   }
 
   /**
+   * `/af configure`: the card above the prompt, opened on what `autofit configure
+   * --show` says Autofit uses now. Only on the terminal, which draws the card.
+   * What to tell the user now.
+   */
+  async function configure(h: Host): Promise<string> {
+    if (drawsIn !== 'terminal') {
+      return CONFIGURE_ELSEWHERE
+    }
+    const run = await h.autofit(['configure', '--show', '--json']).catch(failedRun)
+    const shown = configuredOf(run)
+    if (!shown) {
+      return `Could not read which TabPFN Autofit uses: ${errorOf(run)}`
+    }
+    configuring = { shown, choice: shown.tabpfn, field: shown.url ?? '', check: null, busy: null, error: null }
+    h.redraw()
+    return CONFIGURE_OPEN
+  }
+
+  const configureActions: ConfigureActions = {
+    choose: choice => {
+      if (configuring && !configuring.busy && configuring.choice !== choice) {
+        configuring.choice = choice
+        configuring.error = null
+        host?.redraw()
+      }
+    },
+    edit: text => {
+      if (configuring && configuring.field !== text) {
+        configuring.field = text
+        host?.redraw()
+      }
+    },
+    check: text => void checkServer(text),
+    save: () => void saveConfiguration(),
+    cancel: () => {
+      // A save on its way writes the file anyway: the card waits for it to say so.
+      if (configuring && configuring.busy !== 'saving') {
+        configuring = null
+        host?.redraw()
+      }
+    },
+  }
+
+  /** Enter in the URL field: `autofit configure --tabpfn-url <text> --check-only`, nothing saved. */
+  async function checkServer(text: string): Promise<void> {
+    const h = host
+    const c = configuring
+    if (!h || !c || c.busy) {
+      return
+    }
+    c.field = text
+    c.error = null
+    if (!text.trim()) {
+      c.check = { typed: text, url: null, ok: false, detail: 'type the URL of your TabPFN server, such as http://gpu-box:8080' }
+      h.redraw()
+      return
+    }
+    c.busy = 'checking'
+    c.check = null
+    h.redraw()
+    const run = await h.autofit(['configure', '--tabpfn-url', text.trim(), '--check-only', '--json']).catch(failedRun)
+    if (configuring !== c) {
+      return // closed meanwhile
+    }
+    c.busy = null
+    c.check = serverCheckOf(text, run)
+    h.redraw()
+  }
+
+  /**
+   * Save on the card: the server whose check passed for the URL shown
+   * (`--tabpfn-url`), or the Prior Labs API (`--tabpfn-api`), which starts the
+   * sign-in when there is none. The card closes; a line under the prompt says
+   * what Autofit uses now, then the doctor runs again.
+   */
+  async function saveConfiguration(): Promise<void> {
+    const h = host
+    const c = configuring
+    if (!h || !c || !canSave(c)) {
+      return
+    }
+    const server = c.choice === 'server'
+    c.busy = 'saving'
+    c.error = null
+    h.redraw()
+    const args = server ? ['configure', '--tabpfn-url', c.field.trim(), '--json'] : ['configure', '--tabpfn-api', '--json']
+    const run = await h.autofit(args).catch(failedRun)
+    if (configuring !== c) {
+      return
+    }
+    let out: { url?: unknown; signed_in?: unknown } = {}
+    try {
+      out = JSON.parse(run.stdout) as typeof out
+    } catch {
+      // Not JSON: the reason is in what it printed.
+    }
+    if (run.exitCode !== 0) {
+      c.busy = null
+      c.error = `not saved: ${errorOf(run)}`
+      h.redraw()
+      return
+    }
+    configuring = null
+    h.redraw()
+    if (!server && out.signed_in === false) {
+      // The API needs a sign-in: the code goes under the prompt, as for /af login.
+      const text = await login(h)
+      if (text.startsWith(LOGIN_FAILED)) {
+        pin(`sign-in not started (${text.slice(LOGIN_FAILED.length)}): type /af login`)
+      }
+      return
+    }
+    signIn.waiting = false
+    // Said for a moment, then the doctor's run has the line.
+    pin(server ? `TabPFN: your server at ${typeof out.url === 'string' ? out.url : c.field.trim()}` : 'TabPFN: the Prior Labs API')
+    Object.assign(selfCheck, { done: false, tries: 0, nextMs: nowMs + SIGNED_IN_SHOWN_MS })
+  }
+
+  /**
    * Gives Claude a turn when an experiment has waited a while or the fit ended,
    * when Claude has been driving Autofit and is idle and the prompt is empty.
    * The prompt says what happened in a few sentences (a plugin's prompt carries
@@ -1864,6 +2089,7 @@ export function register(on: On, _options: PluginOptions = {}) {
       // No id: what this conversation follows is not kept for a resume.
     }
     conversationId = conversation
+    drawsIn = e.surface
     // The plugin's folders, for `autofit` runs: no fallback to another install
     // when it rejects. Only these two: the rest (the conversation's id, its trace)
     // would reach the hosts these runs start, and the agent they run.
@@ -2234,6 +2460,9 @@ export function register(on: On, _options: PluginOptions = {}) {
     if (verb === 'login') {
       return { text: await login(host) }
     }
+    if (verb === 'configure') {
+      return { text: await configure(host) }
+    }
     if (verb === 'copy') {
       // The sidebar's copy buttons, for terminals where clicks do not arrive.
       const paths: Record<string, string | null | undefined> = {
@@ -2425,6 +2654,10 @@ export function register(on: On, _options: PluginOptions = {}) {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     learnLayout(e.viewport)
+    // `/af configure`'s card, while open, in place of the approval card.
+    if (configuring && e.surface === 'terminal' && !e.props.hasSurvey) {
+      return configureCard($.ui.resolve(e), configuring, Math.max(e.props.bodyColumns, 30), configureActions)
+    }
     const s = status
     if (!s || !showsCard(s) || e.props.hasSurvey || e.surface !== 'terminal') {
       return next(e)
@@ -2972,6 +3205,99 @@ function card(ui: Ui, s: Status, view: CardView): RenderElement {
       Text({ dimColor: true, children: '1 approve · 2 skip · ctrl+x tab to type an edit' }),
       ...change(ui, waiting.changes, waiting.experiment, true),
       Text({ dimColor: true, wrap: 'truncate-start', children: shortPath(waiting.train_py) }),
+    ]),
+  })
+}
+
+/** Whether Save does anything: the API always, a server once its check passed for the URL shown. */
+function canSave(c: Configuring): boolean {
+  if (c.busy) {
+    return false
+  }
+  return c.choice === 'api' || (c.check?.ok === true && c.check.typed === c.field)
+}
+
+/**
+ * `/af configure`'s card above the prompt: which TabPFN Autofit uses. `1` the
+ * Prior Labs API, `2` the user's own server, whose URL field checks it on Enter;
+ * `3` saves (a server only once its check passed), `4` closes. Digits, as on the
+ * approval card: a bare one in the empty prompt presses them too.
+ */
+function configureCard(ui: Ui, c: Configuring, width: number, act: ConfigureActions): RenderElement {
+  const { Box, Text, Button, Input } = ui
+  const inert = { dimColor: true, onPress: () => undefined }
+  const server = c.choice === 'server'
+  const option = (choice: Configured['tabpfn'], hotkey: string, label: string, aside: string) =>
+    Box({
+      flexDirection: 'row',
+      children: [
+        Text({ color: PLUM, children: c.choice === choice ? '▸ ' : '  ' }),
+        Button({ key: `tabpfn-${choice}`, label, hotkey, plain: true, ...(c.busy ? inert : { onPress: () => act.choose(choice) }) }),
+        Text({ dimColor: true, wrap: 'truncate-end', children: `   ${aside}` }),
+      ],
+    })
+  const check = c.check && c.check.typed === c.field ? c.check : null
+  const signIn = c.shown.signed_in ? 'signed in' : 'you sign in after saving'
+  return Box({
+    flexDirection: 'column',
+    borderStyle: 'round',
+    borderColor: PLUM,
+    paddingX: 1,
+    children: present([
+      Box({
+        flexDirection: 'row',
+        children: [
+          Text({ color: PLUM, bold: true, children: '◆ Autofit ' }),
+          Text({ bold: true, children: 'configure' }),
+          Box({ flexGrow: 1 }),
+          Text({ dimColor: true, wrap: 'truncate-start', children: clip(c.shown.config_file, Math.max(width - 30, 10), false) }),
+        ],
+      }),
+      Text({ children: 'Which TabPFN should Autofit use?' }),
+      option('api', '1', 'Prior Labs TabPFN API', signIn),
+      option('server', '2', 'Your own TabPFN server', 'on-prem container, no sign-in'),
+      server
+        ? Input({
+            key: 'tabpfn-url',
+            label: 'Server URL',
+            placeholder: 'such as http://gpu-box:8080, then Enter to check',
+            value: c.field,
+            submitLabel: 'check',
+            onInput: value => act.edit(value),
+            onSubmit: value => act.check(value),
+          })
+        : null,
+      server && c.busy === 'checking' ? Text({ dimColor: true, children: `checking ${c.field.trim()}…` }) : null,
+      server && check
+        ? Text({ color: check.ok ? 'success' : 'error', wrap: 'wrap', children: `${check.ok ? '✓' : '✗'} ${check.detail}` })
+        : null,
+      c.error ? Text({ color: 'error', wrap: 'wrap', children: `✗ ${c.error}` }) : null,
+      c.shown.error ? Text({ color: 'warning', wrap: 'wrap', children: `The TabPFN setting is not valid: ${c.shown.error}` }) : null,
+      c.shown.source === 'variable'
+        ? Text({
+            color: 'warning',
+            wrap: 'wrap',
+            children: `AUTOFIT_TABPFN_URL is set (${c.shown.url ?? (c.shown.error ? 'not a URL' : 'api')}) and comes first: unset it for the choice saved here to count.`,
+          })
+        : null,
+      Box({
+        flexDirection: 'row',
+        gap: 3,
+        marginTop: 1,
+        children: [
+          Button({ key: 'configure-save', label: c.busy === 'saving' ? 'Saving…' : 'Save', hotkey: '3', plain: true, ...(canSave(c) ? { onPress: () => act.save() } : inert) }),
+          Button({ key: 'configure-cancel', label: 'Cancel', hotkey: '4', plain: true, ...(c.busy === 'saving' ? inert : { onPress: () => act.cancel() }) }),
+          Box({ flexGrow: 1 }),
+          Text({ dimColor: true, wrap: 'truncate-end', children: 'new sessions use it; running ones keep theirs' }),
+        ],
+      }),
+      Text({
+        dimColor: true,
+        wrap: 'truncate-end',
+        children: server
+          ? '1 API · 2 own server · ctrl+x tab, then type the URL and Enter to check · 3 save · 4 cancel'
+          : '1 API · 2 own server · 3 save · 4 cancel',
+      }),
     ]),
   })
 }

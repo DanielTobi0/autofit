@@ -7,9 +7,13 @@ import {
   ALREADY_SIGNED_IN,
   AUTOFIT_SCRIPT,
   COMMAND,
+  CONFIGURE_ELSEWHERE,
+  CONFIGURE_OPEN,
   INSTALLING_NOTICE,
   LOGIN_AFTER_INSTALL,
   RECONNECT_NOTICE,
+  SERVER_SETTING_NOT_VALID,
+  SERVER_UNAVAILABLE,
   SETUP_SCRIPT,
   SIGNED_IN,
   SIGNED_IN_SHOWN_MS,
@@ -21,6 +25,7 @@ import {
   bar,
   cellWidth,
   clip,
+  configuredOf,
   doctorNotice,
   doctorText,
   layoutRows,
@@ -32,6 +37,7 @@ import {
   phaseText,
   scrollTarget,
   setupLines,
+  serverCheckOf,
   sessionOfCall,
   setupOf,
   sparkline,
@@ -544,6 +550,21 @@ function focusOrder(node: RenderNode | RenderNode[] | undefined | null): string[
   const element = node as { type?: string; props?: { key?: string }; key?: string; children?: RenderNode[] }
   const own = element.type === 'Button' || element.type === 'Input' ? [element.props?.key ?? element.key ?? '?'] : []
   return [...own, ...focusOrder(element.children)]
+}
+
+/** The Input with this key in a tree, with its props. */
+function inputOf(node: RenderNode | RenderNode[] | undefined | null, key: string): { props?: Record<string, unknown> } | null {
+  if (node == null || typeof node === 'string') {
+    return null
+  }
+  if (Array.isArray(node)) {
+    return node.map(n => inputOf(n, key)).find(Boolean) ?? null
+  }
+  const element = node as { type?: string; props?: Record<string, unknown>; key?: string; children?: RenderNode[] }
+  if (element.type === 'Input' && (element.props?.key ?? element.key) === key) {
+    return element
+  }
+  return inputOf(element.children, key)
 }
 
 /** The Button with this key in a tree, with its props. */
@@ -3849,5 +3870,274 @@ describe('glyphs', () => {
     expect(clip('a❤️b👨‍👩‍👧cd', 6)).toBe('a❤️b… ')
     expect(clip('tenure', 8)).toBe('tenure  ')
     expect(clip('a\nb', 8, false)).toBe('a b')
+  })
+})
+
+describe('/af configure', () => {
+  const CONFIG_FILE = '/home/u/.autofit/config.json'
+  /** `autofit configure --show --json` for the Prior Labs API, signed in unless said. */
+  const onApi = (signedIn = true) => ({
+    tabpfn: 'api',
+    url: null,
+    source: 'default',
+    config_file: CONFIG_FILE,
+    signed_in: signedIn,
+    text: 'Autofit uses the Prior Labs TabPFN API.',
+  })
+  /** The same for a server saved with `autofit configure`. */
+  const onServer = (url = 'http://old-box:8080', source = 'file') => ({
+    tabpfn: 'server',
+    url,
+    source,
+    config_file: CONFIG_FILE,
+    signed_in: false,
+    text: `Autofit uses your TabPFN server at ${url}.`,
+  })
+  const CHECKED = {
+    tabpfn: 'server',
+    url: 'http://gpu-box:8080',
+    saved: false,
+    check: { ok: true, models: ['v3.5', 'v3.5-fast', 'v4'], default_model: 'v4', devices: ['cuda:0', 'cuda:1'], detail: 'TabPFN-4 available (v3.5, v3.5-fast, v4), 2 GPUs' },
+    text: 'http://gpu-box:8080 answers: TabPFN-4 available.',
+  }
+  const refused = (error: string): Answer => ({ exitCode: 1, stdout: `${JSON.stringify({ error })}\n`, stderr: '' })
+  /** The `configure` runs of a world, without the `autofit` and the `--json`. */
+  const configureRuns = (w: { ran: (verb: string) => string[][] }) => w.ran('configure').map(r => r.slice(2).filter(a => a !== '--json'))
+
+  /** A world whose `autofit configure` answers as the CLI does: `--show` from `shown()`, a check of gpu-box passes. */
+  function configured(on: On, shown: () => object, options: Options = {}, current: () => Status | null = () => FITTING) {
+    return world(on, current, {
+      ...options,
+      answer: argv => {
+        const own = options.answer?.(argv)
+        if (own) {
+          return own
+        }
+        if (argv[1] !== 'configure') {
+          return undefined
+        }
+        if (argv[2] === '--show') {
+          return ok(shown())
+        }
+        if (argv[2] === '--tabpfn-api') {
+          return ok({ tabpfn: 'api', url: null, saved: true, signed_in: (shown() as { signed_in: boolean }).signed_in, text: 'Autofit uses the Prior Labs TabPFN API.' })
+        }
+        const url = argv[3] ?? ''
+        if (!url.includes('gpu-box')) {
+          return refused(`no answer from http://${url}: connection refused`)
+        }
+        return ok({ ...CHECKED, saved: !argv.includes('--check-only'), ...(argv.includes('--check-only') ? {} : { config_file: CONFIG_FILE }) })
+      },
+    })
+  }
+
+  test('opens the card on what Autofit uses now: the server chosen, its URL in the field; the approval card waits behind it', async ($, on) => {
+    const w = configured(on, () => onServer())
+
+    await $.session.start(SESSION)
+    const { text } = await $.command.run(typed('configure'))
+    const card = textOf(await $.ui.render(BAND))
+
+    expect(text).toBe(CONFIGURE_OPEN)
+    expect(configureRuns(w)).toEqual([['--show']])
+    expect(card).toContain('Which TabPFN should Autofit use?')
+    expect(card).toContain('Prior Labs TabPFN API')
+    expect(card).toContain('Your own TabPFN server')
+    expect(card).toContain(CONFIG_FILE)
+    // The field is drawn, so the server is the choice, holding the saved URL.
+    expect(inputOf(await $.ui.render(BAND), 'tabpfn-url')?.props?.value).toBe('http://old-box:8080')
+    expect(focusOrder(await $.ui.render(BAND))).toEqual(['tabpfn-api', 'tabpfn-server', 'tabpfn-url', 'configure-save', 'configure-cancel'])
+  })
+
+  test('a server: Save does nothing before a check passes; Enter checks the URL, then Save saves it and the card closes', async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-server' })
+    expect(textOf(await $.ui.render(BAND))).toContain('Server URL')
+
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+    expect(configureRuns(w)).toEqual([['--show']])
+
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'gpu-box:8080' })
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080', '--check-only'])
+    expect(textOf(await $.ui.render(BAND))).toContain('✓ http://gpu-box:8080 answers: TabPFN-4 available (v3.5, v3.5-fast, v4), 2 GPUs')
+
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-url', 'gpu-box:8080'])
+    expect(textOf(await $.ui.render(BAND))).not.toContain('Which TabPFN')
+    expect(w.statuses.at(-1)).toBe('TabPFN: your server at http://gpu-box:8080')
+  })
+
+  test('a failed check: the reason in the card, and Save stays off; a passing check no longer counts once the URL is changed', async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-server' })
+    await $.ui.render(BAND)
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'other-box:8080' })
+
+    expect(textOf(await $.ui.render(BAND))).toContain('✗ no answer from http://other-box:8080: connection refused')
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+    expect(configureRuns(w).filter(r => !r.includes('--check-only') && r[0] !== '--show')).toEqual([])
+
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'gpu-box:8080' })
+    await $.ui.input({ plugin: 'autofit', key: 'tabpfn-url', text: 'gpu-box:9090', kind: 'change' })
+    const card = textOf(await $.ui.render(BAND))
+    expect(card).not.toContain('✓')
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+    expect(configureRuns(w).filter(r => !r.includes('--check-only') && r[0] !== '--show')).toEqual([])
+  })
+
+  test('the Prior Labs API without a sign-in: saved, then the sign-in starts with its code under the prompt', async ($, on) => {
+    const w = configured(on, () => onServer(), {
+      answer: argv =>
+        argv[1] === 'login' && argv[2] === '--start'
+          ? ok({ already: false, browser_opened: true, user_code: 'BCDF-GHJK', verification_uri: 'https://platform.example/device', expires_in: 600, text: 'To sign in, open the link.' })
+          : argv[1] === 'login' && argv[2] === '--finish'
+            ? new Promise<Answer>(() => {})
+            : undefined,
+    })
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'tabpfn-api' })
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-api'])
+    expect(w.ran('login').map(r => r[2])).toEqual(['--start', '--finish'])
+    expect(w.statuses.at(-1)).toBe('approve code BCDF-GHJK at https://platform.example/device')
+    expect(textOf(await $.ui.render(BAND))).not.toContain('Which TabPFN')
+  })
+
+  test('the Prior Labs API, signed in: saved, said for a moment, then the doctor runs again', async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start(SESSION)
+    await $.ui.render(footer(true))
+    await w.clock.advance(SCAN_MS)
+    const doctors = w.ran('doctor').length
+    await $.command.run(typed('configure'))
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+
+    expect(w.ran('login')).toEqual([])
+    expect(w.statuses.at(-1)).toBe('TabPFN: the Prior Labs API')
+    await w.clock.advance(SIGNED_IN_SHOWN_MS + SCAN_MS)
+    expect(w.ran('doctor').length).toBeGreaterThan(doctors)
+  })
+
+  test('Cancel closes the card, saving nothing, and the approval card is back', async ($, on) => {
+    const w = configured(on, () => onApi(), {}, () => WAITING)
+
+    await $.session.start(SESSION)
+    await w.clock.advance(TICK)
+    await $.command.run(typed('configure'))
+    expect(textOf(await $.ui.render(BAND))).not.toContain('waits for your decision')
+    await $.ui.press({ plugin: 'autofit', key: 'configure-cancel' })
+
+    expect(configureRuns(w)).toEqual([['--show']])
+    const card = textOf(await $.ui.render(BAND))
+    expect(card).not.toContain('Which TabPFN')
+    expect(card).toContain('waits for your decision')
+  })
+
+  test('while the card is open, a 1 typed in the prompt is not an approval', async ($, on) => {
+    const w = world(on, () => WAITING, {
+      answer: argv => (argv[1] === 'configure' ? ok(onApi()) : undefined),
+    })
+
+    await $.session.start(SESSION)
+    await w.clock.advance(TICK)
+    expect(textOf(await $.ui.render(BAND))).toContain('waits for your decision')
+    await $.command.run(typed('configure'))
+    expect(textOf(await $.ui.render(BAND))).toContain('Which TabPFN')
+    await $.prompt.submit(prompt('1'))
+
+    expect(w.ran('approve')).toEqual([])
+  })
+
+  test('AUTOFIT_TABPFN_URL set: the card says it comes first', async ($, on) => {
+    configured(on, () => onServer('http://env-box:8080', 'variable'))
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+
+    expect(textOf(await $.ui.render(BAND))).toContain('AUTOFIT_TABPFN_URL is set (http://env-box:8080) and comes first')
+  })
+
+  test('AUTOFIT_TABPFN_URL=api: the card names it, not an empty URL', async ($, on) => {
+    configured(on, () => ({ ...onApi(), source: 'variable' }))
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+
+    expect(textOf(await $.ui.render(BAND))).toContain('AUTOFIT_TABPFN_URL is set (api) and comes first')
+  })
+
+  test('a saved setting that is not a URL: the card opens on the server, with the reason, to fix it', async ($, on) => {
+    const error = "/home/u/.autofit/config.json: the TabPFN server URL must start with http:// or https://, not 'ftp://x'"
+    configured(on, () => ({ ...onServer(), url: null, error }))
+
+    await $.session.start(SESSION)
+    const { text } = await $.command.run(typed('configure'))
+
+    expect(text).toBe(CONFIGURE_OPEN)
+    expect(textOf(await $.ui.render(BAND))).toContain(`The TabPFN setting is not valid: ${error}`)
+    expect(inputOf(await $.ui.render(BAND), 'tabpfn-url')?.props?.value).toBe('')
+  })
+
+  test('Cancel does nothing while a save is on its way: the save writes the file anyway', async ($, on) => {
+    const w = configured(on, () => onApi(), {
+      answer: argv => (argv[1] === 'configure' && argv[2] === '--tabpfn-api' ? new Promise<Answer>(() => {}) : undefined),
+    })
+
+    await $.session.start(SESSION)
+    await $.command.run(typed('configure'))
+    await $.ui.render(BAND)
+    await $.ui.press({ plugin: 'autofit', key: 'configure-save' })
+    await $.ui.press({ plugin: 'autofit', key: 'configure-cancel' })
+
+    expect(configureRuns(w).at(-1)).toEqual(['--tabpfn-api'])
+    const card = textOf(await $.ui.render(BAND))
+    expect(card).toContain('Which TabPFN')
+    expect(card).toContain('Saving…')
+  })
+
+  test('where no card is drawn: how to configure instead, and no run', async ($, on) => {
+    const w = configured(on, () => onApi())
+
+    await $.session.start({ ...SESSION, surface: 'desktop' })
+    const { text } = await $.command.run(typed('configure'))
+
+    expect(text).toBe(CONFIGURE_ELSEWHERE)
+    expect(configureRuns(w)).toEqual([])
+  })
+
+  test('the doctor: an unusable server, alone, is named with /af configure; with more, the doctor', () => {
+    const down = { name: 'tabpfn_server', ok: false, detail: 'no answer from http://gpu-box:8080', fix: 'Start the server or fix its URL with /af configure.' }
+    const login = { name: 'claude_login', ok: true, detail: 'Claude Code logged in', fix: null }
+    const noClaude = { name: 'claude', ok: false, detail: 'Claude Code not found', fix: 'Install it.' }
+
+    expect(doctorNotice([down, login], null, false)).toBe(SERVER_UNAVAILABLE)
+    expect(SERVER_UNAVAILABLE.length).toBeLessThanOrEqual(80)
+    expect(doctorNotice([down, noClaude], null, false)).toBe('cannot run yet (TabPFN server, Claude Code): type /af doctor')
+    expect(doctorNotice([{ ...down, ok: true, detail: 'TabPFN: your server at http://gpu-box:8080', fix: null }, login], null, false)).toBeNull()
+    const notURL = { ...down, detail: "TabPFN server setting not valid: AUTOFIT_TABPFN_URL: 'ftp://x' is not a URL" }
+    expect(doctorNotice([notURL, login], null, false)).toBe(SERVER_SETTING_NOT_VALID)
+    expect(SERVER_SETTING_NOT_VALID.length).toBeLessThanOrEqual(80)
+  })
+
+  test('configuredOf and serverCheckOf: the CLI answers read, an error kept as the reason', () => {
+    expect(configuredOf(ok(onServer()))).toMatchObject({ tabpfn: 'server', url: 'http://old-box:8080', source: 'file' })
+    expect(configuredOf({ exitCode: 1, stdout: '{"error": "x"}', stderr: '' })).toBeNull()
+    expect(serverCheckOf('gpu-box:8080', ok(CHECKED))).toEqual({ typed: 'gpu-box:8080', url: 'http://gpu-box:8080', ok: true, detail: 'http://gpu-box:8080 answers: TabPFN-4 available (v3.5, v3.5-fast, v4), 2 GPUs' })
+    expect(serverCheckOf('x', refused('this server has no TabPFN-4 (it has v3.5)'))).toEqual({ typed: 'x', url: null, ok: false, detail: 'this server has no TabPFN-4 (it has v3.5)' })
   })
 })

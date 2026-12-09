@@ -2181,3 +2181,48 @@ def test__ensemble__single_on_a_finished_session__says_continue_rebuilds(
     assert out["text"].startswith("Final model: the best experiment alone")
     assert "pins count only in the ensemble" in out["text"]
     assert "`autofit continue` does that, with no new experiment" in out["text"]
+
+
+def test__check_setup__tabpfn_server__its_check_in_place_of_the_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from autofit import settings
+    from tests.fake_tabpfn_server import fake_tabpfn_server
+
+    monkeypatch.delenv("TABPFN_TOKEN", raising=False)
+    monkeypatch.setenv("AUTOFIT_CONFIG_FILE", str(tmp_path / "config.json"))
+    monkeypatch.setenv("AUTOFIT_VIA_PLUGIN", "1")
+    with fake_tabpfn_server() as server:
+        settings.save_tabpfn_url(server.url)
+        ready = control.check_setup(tmp_path / "sessions", tabpfn_tokens=True)
+        server.models = ["v3.5"]
+        old = control.check_setup(tmp_path / "sessions")
+
+    row = ready["checks"][0]
+    assert [c["name"] for c in ready["checks"]][0] == "tabpfn_server"
+    assert "tabpfn_token" not in [c["name"] for c in ready["checks"]]
+    assert row["ok"] and row["detail"] == (
+        f"TabPFN: your TabPFN server at {server.url} (set with /af configure), "
+        "TabPFN-4 available (v3.5, v4), 2 GPUs"
+    )
+    assert ready["tabpfn_server"] == server.url
+    assert ready["tabpfn_tokens_left"] is None  # a server counts no tokens
+    failing = old["checks"][0]
+    assert not failing["ok"] and "has no TabPFN-4" in failing["detail"]
+    assert failing["fix"] == (
+        f"Start the TabPFN server at {server.url}, or change it with /af configure."
+    )
+
+
+def test__check_setup__tabpfn_setting_not_a_url__a_failed_server_row_without_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AUTOFIT_TABPFN_URL", "ftp://x")
+    out = control.check_setup(tmp_path / "sessions", tabpfn_tokens=True)
+
+    names = [c["name"] for c in out["checks"]]
+    assert "tabpfn_token" not in names
+    row = out["checks"][names.index("tabpfn_server")]
+    assert not row["ok"] and row["detail"].startswith("TabPFN server setting not valid")
+    assert out["tabpfn_server"] is None
+    assert out["tabpfn_tokens_left"] is None

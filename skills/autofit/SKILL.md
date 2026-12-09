@@ -44,7 +44,27 @@ user in right away, before any setup question:
    `check_setup` again and go on with the setup. No restart is needed.
 
 A `TABPFN_TOKEN` that is refused is not fixed by a sign-in: pass on
-`check_setup`'s fix. If the `autofit` tools are missing altogether, the plugin is still
+`check_setup`'s fix.
+
+Autofit runs TabPFN either on the Prior Labs TabPFN API (the sign-in above) or
+on the user's own TabPFN server, an on-prem container, which has no sign-in.
+`check_setup` then has a `tabpfn_server` check, with the server's URL, in place
+of the token's, and no `tabpfn_tokens_left`: never sign in or ask about TabPFN
+tokens for a server. When there is no token yet and the user has said nothing
+about where TabPFN runs, ask once, before signing in: "the Prior Labs TabPFN
+API (Recommended)" or "your own TabPFN server". For the server, ask its URL, or
+point them to `/af configure`, which asks the same in a card. When the user
+names the server ("use our TabPFN at gpu-box:8080"), run `autofit configure
+--tabpfn-url <URL> --json`: it checks the server's `/health` for TabPFN-4 and
+saves the URL only when the check passes; pass on its `error` when it fails.
+`autofit configure --tabpfn-api --json` switches back to the API, and
+`autofit configure --show --json` says which is in use. New sessions use the
+change; a running session keeps the TabPFN it started with. A failed
+`tabpfn_server` check means the server does not answer or has no TabPFN-4, or
+the setting is not a URL (then `tabpfn_server` is null): pass on its fix; a
+sign-in does not help.
+
+If the `autofit` tools are missing altogether, the plugin is still
 installing Autofit, which takes about a minute and connects the tools when it is
 done: tell the user so. If they are still missing after that, ask the user to run
 `/mcp` and reconnect `autofit`.
@@ -602,7 +622,8 @@ Say it at the Budget question, in the question and its options' descriptions
     usage limits instead.
 - TabPFN, from `tabpfn_tokens_left`: the tokens the account has left of its
   `period` budget and when it `resets`, or, with `left` null, that it has no
-  limit; nothing when `tabpfn_tokens_left` is null. What one experiment takes
+  limit; nothing when `tabpfn_tokens_left` is null. On a TabPFN server
+  (`tabpfn_server`), nothing: it counts no tokens. What one experiment takes
   comes with `start_session`'s text, which says when the budget does not fit.
 
 ### Lookup tables
@@ -923,7 +944,8 @@ When you name a typed command, use one of these, never a guess: `/af` opens the
 sidebar (without one, it prints the session); `/af p` pauses or resumes; `/af a` turns approval on or off; `/af 1`
 approves and `/af 2` skips the waiting experiment; `/af stop`, `/af budget <n>`,
 `/af steer <text>`, `/af continue [n]`; `/af doctor` checks the setup and the
-layout; `/af login` signs in to TabPFN. `/autofit` is the long form of `/af`.
+layout; `/af login` signs in to TabPFN; `/af configure` picks the TabPFN API or
+the user's own TabPFN server. `/autofit` is the long form of `/af`.
 
 ## 4. An experiment waits for a decision (approval on)
 
@@ -1187,6 +1209,7 @@ numbers from it as they are.
 | `predict` | `autofit predict -s ID new.csv [-o out.csv] [--table NAME=PATH]...` |
 | `score_session` | `autofit score -s ID test.csv [--table NAME=PATH]...` |
 | `check_setup` | `autofit doctor --tokens` |
+| (none) | `autofit configure --show`, `autofit configure --tabpfn-url URL [--check-only]`, `autofit configure --tabpfn-api` |
 | `list_sessions` | `autofit sessions [--data data.csv] [--archived]` |
 | `name_session` | `autofit name -s ID "first try"` |
 | `archive_session` | `autofit archive -s ID [--undo]` |
