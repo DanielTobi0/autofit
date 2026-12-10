@@ -188,21 +188,23 @@ def score_csv(
     """The session's metric on a labeled test set: final model and plain TabPFN.
 
     `tables` are new versions of the lookup tables, as for `predict_csv`. Plain
-    TabPFN reads the test set alone. Rows without a target are left out, as the
-    session's folds leave them out, and counted in `unlabeled_rows`.
+    TabPFN reads the test set alone. No metric can score a row without a target:
+    those rows are left out and counted in `unlabeled_rows`.
     """
     model = load_model(session_dir)
     meta = _meta(session_dir)
     target = (meta.get("data") or {}).get("target")
-    df = pd.read_csv(test)
+    # The target as text: a blank would make integer labels floats (1.0, not 1).
+    # They are read as numbers again once the blanks are left out.
+    df = pd.read_csv(test, dtype={target: str} if target else None)
     if not target or target not in df.columns:
         raise ValueError(f"the test set needs the target column {target!r}")
-    # Rows without a target score nothing, as in the session's own folds.
+    # No metric can score a row without a target.
     labeled = df[target].notna()
     if not labeled.any():
         raise ValueError(f"the test set has no values in its target column {target!r}")
     df = df[labeled].reset_index(drop=True)
-    y = df[target]
+    y = canonical_target(df[target])
     _check_labels(model, y)  # before the baseline's refit, which takes a while
     X_train, y_train, training_tables = _training(session_dir)
     new_tables = _lookup_tables(tables, training_tables)
